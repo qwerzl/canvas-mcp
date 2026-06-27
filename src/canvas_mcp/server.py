@@ -55,6 +55,8 @@ from .tools import (
     register_shared_file_tools,
     register_shared_messaging_tools,
     register_shared_module_tools,
+    register_shared_quiz_tools,
+    register_student_quiz_tools,
     register_student_tools,
 )
 
@@ -236,11 +238,13 @@ def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
     register_shared_module_tools(mcp)
     register_shared_file_tools(mcp)
     register_shared_messaging_tools(mcp)
+    register_shared_quiz_tools(mcp)
     register_discovery_tools(mcp)
 
     # Student-specific tools
     if role in ("student", "all"):
         register_student_tools(mcp)
+        register_student_quiz_tools(mcp)  # take Classic Quizzes (start/answer/submit)
 
     # Educator-specific tools
     if role in ("educator", "all"):
@@ -342,7 +346,7 @@ def main() -> None:
         "--role",
         choices=["student", "educator", "all"],
         default=None,
-        help="Tool profile: student (~31 tools), educator (~86 tools), all (default: all)"
+        help="Tool profile: student (~38 tools), educator (~89 tools), all (default: all)"
     )
 
     args = parser.parse_args()

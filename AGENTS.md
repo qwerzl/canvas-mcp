@@ -30,7 +30,7 @@ Reduce tool overhead by setting a role-based profile. Only tools relevant to the
 # In .env:
 CANVAS_ROLE=student    # ~32 tools (student + shared)
 CANVAS_ROLE=educator   # ~87 tools (educator + shared)
-CANVAS_ROLE=all        # All 92 tools (default)
+CANVAS_ROLE=all        # All 97 tools (default)
 ```
 
 Or via CLI flag: `canvas-mcp-server --role student` (CLI flag takes precedence over env var).
@@ -47,6 +47,9 @@ Personal academic tracking using Canvas "self" endpoints. Students only see thei
 | `get_my_submission_status` | What's submitted vs missing |
 | `get_my_course_grades` | Current grades across courses |
 | `get_my_peer_reviews_todo` | Pending peer reviews to complete |
+| `start_quiz_attempt` | Begin a Classic Quiz attempt; returns tokens + questions |
+| `answer_quiz_questions` | Record answers for an in-progress attempt (no submit) |
+| `submit_quiz_attempt` | Turn in (complete) a quiz attempt — irreversible |
 
 ### Educator Tools
 Course management, grading, and analytics. Requires instructor/TA role.
@@ -97,6 +100,30 @@ Content access tools available to all authenticated users.
 | `list_discussion_entries` | Posts in a discussion |
 | `post_discussion_entry` | Add a discussion post |
 | `reply_to_discussion_entry` | Reply to a post |
+| `list_quizzes` | List Classic Quizzes in a course (read-only) |
+| `get_quiz_details` | Quiz settings: attempts, time limit, question count (read-only) |
+
+### Quiz Tools (Classic Quizzes)
+Browse/inspect any Classic Quiz; take one as a student. **New Quizzes** (the
+`quiz_lti` engine) are not supported by the Canvas REST API — they appear via
+`list_assignments` and cannot be taken through these tools.
+
+| Tool | Role | Purpose |
+|------|------|---------|
+| `list_quizzes` | Shared | List Classic Quizzes (optional `search_term`) |
+| `get_quiz_details` | Shared | Settings: type, attempts, time limit, question count, lock state |
+| `start_quiz_attempt` | Student | Start/resume an attempt; returns `quiz_submission_id`, `attempt`, `validation_token`, and the questions with answer-choice IDs |
+| `answer_quiz_questions` | Student | Record answers for the open attempt (call repeatedly; never auto-submits) |
+| `submit_quiz_attempt` | Student | Complete/turn in the attempt — **irreversible** |
+
+Taking a quiz is a multi-step flow because Canvas issues a `validation_token`
+and reveals the questions only after an attempt is started:
+`start_quiz_attempt` → `answer_quiz_questions` → `submit_quiz_attempt`. Carry the
+`quiz_submission_id`, `attempt`, and `validation_token` from the first call
+through the next two. The `answer` value format depends on the question type
+(multiple-choice → answer id; multiple-answers → array of ids; essay/short-answer
+→ string; numerical → number; fill-in-multiple-blanks → `{blank: text}`;
+multiple-dropdowns → `{blank: answer_id}`; matching → `[{answer_id, match_id}]`).
 
 ### Learning Designer Tools
 Course design, quality assurance, and accessibility compliance.
@@ -153,6 +180,27 @@ Is it a simple query?
 
 3. "What peer reviews do I need to do?"
    → get_my_peer_reviews_todo()
+```
+
+### Student: Take a Classic Quiz
+```
+1. "What quizzes are open in BADM 350?"
+   → list_quizzes(course_id)            # find the quiz_id
+
+2. "How is the quiz set up?"
+   → get_quiz_details(course_id, quiz_id)   # attempts, time limit, etc.
+
+3. "Start it and show me the questions"
+   → start_quiz_attempt(course_id, quiz_id)
+     # keep quiz_submission_id, attempt, validation_token from the response
+
+4. "Record my answers" (does NOT submit)
+   → answer_quiz_questions(quiz_submission_id, attempt, validation_token,
+                           answers='{"<q_id>": <answer>, ...}')
+
+5. "Turn it in" (irreversible — only when ready)
+   → submit_quiz_attempt(course_id, quiz_id, quiz_submission_id,
+                         attempt, validation_token)
 ```
 
 ### Educator: Check Assignment Progress
@@ -217,6 +265,7 @@ Some Canvas API endpoints have bugs or limitations that prevent certain operatio
 | Tool | Issue | Workaround |
 |------|-------|------------|
 | `update_rubric` | Partial updates wipe all criteria (full replacement, not PATCH) | Edit rubrics via Canvas web UI |
+| `list_quizzes` / quiz tools | Only **Classic Quizzes** are exposed by the REST API; **New Quizzes** (`quiz_lti`) cannot be listed or taken | Open New Quizzes in the Canvas web UI; they also appear via `list_assignments` |
 
 **Working rubric tools:** `create_rubric`, `list_rubrics`, `get_rubric`, `get_rubric_assessment`, `associate_rubric`, `grade_with_rubric`, `bulk_grade_submissions`
 
