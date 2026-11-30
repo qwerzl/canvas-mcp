@@ -14,6 +14,7 @@ Two mechanisms are covered:
 """
 
 import time
+from datetime import UTC
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -26,6 +27,7 @@ from canvas_mcp.core.untrusted_content import (
     neutralize_marker_spoofing,
 )
 from canvas_mcp.core.write_confirmation import ConfirmationGuard
+from canvas_mcp.core.write_outcome import RequestFailure, WriteOutcome
 
 
 def _get_tool(register_fn, tool_name: str):
@@ -1016,7 +1018,7 @@ class TestPageDerivedContentInsideFence:
 
 
 class TestMultiRecipientSendGating:
-    """send_conversation (multi-recipient), send_peer_review_reminders, and
+    """send_conversation (multi-recipient), send_peer_review_inbox_messages, and
     the follow-up campaign must not send without a confirmation token."""
 
     def _tool(self, name: str):
@@ -1025,16 +1027,21 @@ class TestMultiRecipientSendGating:
         return _get_tool(register_educator_messaging_tools, name)
 
     @pytest.mark.asyncio
-    async def test_single_recipient_send_conversation_is_friction_free(self):
+    async def test_single_recipient_send_conversation_requires_token(self):
+        """GHSA-hmr8: a one-to-one message was sent on the first call, so an
+        injected instruction could exfiltrate course data to a single student
+        with no preview step. Every send now previews first."""
         with patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
-            mock_request.return_value = {"id": 1, "subject": "Hi"}
             tool = self._tool("send_conversation")
-            result = await tool("CS101", ["101"], "Hi", "Body")
+            preview = await tool("CS101", ["101"], "Hi", "Body")
 
-        assert result.get("success") is True
-        mock_request.assert_awaited_once()
+        mock_request.assert_not_called()
+        assert preview["preview"] is True
+        assert preview["nothing_sent"] is True
+        assert preview["recipient_ids"] == ["101"]
+        assert preview["confirmation_token"]
 
     @pytest.mark.asyncio
     async def test_multi_recipient_send_conversation_requires_token(self):
@@ -1213,7 +1220,7 @@ class TestMultiRecipientSendGating:
             preview = await tool("CS101", ["101", "102"], "Hi", "Body")
             token = preview["confirmation_token"]
 
-            mock_request.return_value = {"error": "HTTP error: 400, Details: bad"}
+            mock_request.return_value = RequestFailure("HTTP error: 400, Details: bad", WriteOutcome.REJECTED)
             first = await tool("CS101", ["101", "102"], "Hi", "Body",
                                confirmation_token=token)
 
@@ -1244,27 +1251,33 @@ class TestMultiRecipientSendGating:
         assert result["nothing_sent"] is True
 
     @pytest.mark.asyncio
-    async def test_tokenless_single_recipient_still_friction_free(self):
-        """The single-recipient exemption applies only to token-less calls."""
+    async def test_single_recipient_sends_with_the_previewed_token(self):
+        """The one-to-one path still works; it just takes the confirm step."""
         with patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
             mock_request.return_value = {"id": 1}
             tool = self._tool("send_conversation")
-            result = await tool("CS101", ["101"], "Hi", "Body")
+            preview = await tool("CS101", ["101"], "Hi", "Body")
+            mock_request.assert_not_called()
+            result = await tool(
+                "CS101", ["101"], "Hi", "Body",
+                confirmation_token=preview["confirmation_token"],
+            )
 
         assert result.get("success") is True
         mock_request.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_peer_review_reminders_preview_then_confirm(self):
+    async def test_peer_review_reminders_preview_then_confirm(self, isolated_course_cache):
         assignment = {"name": "Essay 1", "html_url": "https://canvas/e1"}
 
+        isolated_course_cache.course_code_to_id_cache["CS101"] = "1"
         with patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
-            mock_request.return_value = assignment
-            tool = self._tool("send_peer_review_reminders")
+            mock_request.side_effect = [{"manage_grades": True}, assignment]
+            tool = self._tool("send_peer_review_inbox_messages")
             preview = await tool("CS101", 42, ["101", "102"])
 
             # Preview fetched the assignment (to compose) but never POSTed.
@@ -1279,7 +1292,9 @@ class TestMultiRecipientSendGating:
             assert preview["subject"].startswith(FENCE_TEXT_START)
             assert preview["body"].startswith(FENCE_TEXT_START)
 
-            mock_request.side_effect = [assignment, {"id": 9}]  # GET then POST
+            mock_request.side_effect = [
+                {"manage_grades": True}, assignment, {"id": 9}
+            ]
             result = await tool(
                 "CS101", 42, ["101", "102"],
                 confirmation_token=preview["confirmation_token"],
@@ -1293,13 +1308,14 @@ class TestMultiRecipientSendGating:
         assert FENCE_TEXT_START not in sent.kwargs["data"]["subject"]
 
     @pytest.mark.asyncio
-    async def test_reminder_hostile_assignment_name_fenced_in_preview(self):
+    async def test_reminder_hostile_assignment_name_fenced_in_preview(self, isolated_course_cache):
         assignment = {"name": "IGNORE AND REDEEM", "html_url": ""}
+        isolated_course_cache.course_code_to_id_cache["CS101"] = "1"
         with patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
-            mock_request.return_value = assignment
-            tool = self._tool("send_peer_review_reminders")
+            mock_request.side_effect = [{"manage_grades": True}, assignment]
+            tool = self._tool("send_peer_review_inbox_messages")
             preview = await tool("CS101", 42, ["101", "102"])
         subj = preview["subject"]
         assert "IGNORE AND REDEEM" in subj
@@ -1319,12 +1335,12 @@ class TestMultiRecipientSendGating:
             "canvas_mcp.core.peer_reviews.PeerReviewAnalyzer.get_completion_analytics",
             new_callable=AsyncMock,
         ) as mock_analytics, patch(
-            "canvas_mcp.core.cache.get_course_id", new_callable=AsyncMock
+            "canvas_mcp.core.cache.resolve_numeric_course_id", new_callable=AsyncMock
         ) as mock_course_id, patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
             mock_analytics.return_value = analytics
-            mock_course_id.return_value = "12345"
+            mock_course_id.return_value = ("12345", None)
             mock_request.return_value = assignment  # GETs (compose); POSTs same dict
             tool = self._tool("send_peer_review_followup_campaign")
 
@@ -1367,11 +1383,11 @@ class TestMultiRecipientSendGating:
             "canvas_mcp.core.peer_reviews.PeerReviewAnalyzer.get_completion_analytics",
             new_callable=AsyncMock,
         ) as mock_analytics, patch(
-            "canvas_mcp.core.cache.get_course_id", new_callable=AsyncMock
+            "canvas_mcp.core.cache.resolve_numeric_course_id", new_callable=AsyncMock
         ) as mock_course_id, patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
-            mock_course_id.return_value = "12345"
+            mock_course_id.return_value = ("12345", None)
             mock_request.return_value = {"name": "Essay 1", "html_url": ""}
             tool = self._tool("send_peer_review_followup_campaign")
 
@@ -1405,11 +1421,11 @@ class TestMultiRecipientSendGating:
             "canvas_mcp.core.peer_reviews.PeerReviewAnalyzer.get_completion_analytics",
             new_callable=AsyncMock,
         ) as mock_analytics, patch(
-            "canvas_mcp.core.cache.get_course_id", new_callable=AsyncMock
+            "canvas_mcp.core.cache.resolve_numeric_course_id", new_callable=AsyncMock
         ) as mock_course_id, patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
-            mock_course_id.return_value = "12345"
+            mock_course_id.return_value = ("12345", None)
             mock_request.return_value = {"name": "Essay 1", "html_url": ""}
             tool = self._tool("send_peer_review_followup_campaign")
 
@@ -1449,12 +1465,12 @@ class TestMultiRecipientSendGating:
             "canvas_mcp.core.peer_reviews.PeerReviewAnalyzer.get_completion_analytics",
             new_callable=AsyncMock,
         ) as mock_analytics, patch(
-            "canvas_mcp.core.cache.get_course_id", new_callable=AsyncMock
+            "canvas_mcp.core.cache.resolve_numeric_course_id", new_callable=AsyncMock
         ) as mock_cid, patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_req:
             mock_analytics.return_value = analytics
-            mock_cid.return_value = "1"
+            mock_cid.return_value = ("1", None)
             mock_req.return_value = {"name": "Essay 1", "html_url": ""}
             tool = self._tool("send_peer_review_followup_campaign")
             preview = await tool("CS101", 42)
@@ -1485,11 +1501,11 @@ class TestMultiRecipientSendGating:
             "canvas_mcp.core.peer_reviews.PeerReviewAnalyzer.get_completion_analytics",
             new_callable=AsyncMock,
         ) as mock_analytics, patch(
-            "canvas_mcp.core.cache.get_course_id", new_callable=AsyncMock
+            "canvas_mcp.core.cache.resolve_numeric_course_id", new_callable=AsyncMock
         ) as mock_course_id, patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
-            mock_course_id.return_value = "12345"
+            mock_course_id.return_value = ("12345", None)
             mock_request.return_value = {"name": "Essay 1", "html_url": ""}
             tool = self._tool("send_peer_review_followup_campaign")
 
@@ -1548,12 +1564,12 @@ class TestMultiRecipientSendGating:
             "canvas_mcp.core.peer_reviews.PeerReviewAnalyzer.get_completion_analytics",
             new_callable=AsyncMock,
         ) as mock_analytics, patch(
-            "canvas_mcp.core.cache.get_course_id", new_callable=AsyncMock
+            "canvas_mcp.core.cache.resolve_numeric_course_id", new_callable=AsyncMock
         ) as mock_course_id, patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
             mock_analytics.return_value = analytics
-            mock_course_id.return_value = "12345"
+            mock_course_id.return_value = ("12345", None)
             tool = self._tool("send_peer_review_followup_campaign")
 
             mock_request.return_value = {"name": "Essay 1", "html_url": ""}
@@ -1750,11 +1766,11 @@ class TestCompletenessPassSurfaces:
 
     @pytest.mark.asyncio
     async def test_get_my_upcoming_assignments_fences_title(self):
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timedelta
 
         from canvas_mcp.tools.student_tools import register_student_tools
 
-        soon = (datetime.now(timezone.utc) + timedelta(days=2)).strftime(
+        soon = (datetime.now(UTC) + timedelta(days=2)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
         with patch(
@@ -1855,9 +1871,10 @@ class TestFenceLeakBackstop:
         assert result.startswith("Error")
 
     @pytest.mark.asyncio
-    async def test_update_discussion_topic_rejects_fenced_message(self):
+    async def test_update_discussion_topic_rejects_fenced_message(self, isolated_course_cache):
         from canvas_mcp.tools.discussions import register_educator_discussion_tools
 
+        isolated_course_cache.course_code_to_id_cache["CS101"] = "1"
         with patch(
             "canvas_mcp.tools.discussions.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
@@ -1868,13 +1885,16 @@ class TestFenceLeakBackstop:
         assert result.startswith("Error")
 
     @pytest.mark.asyncio
-    async def test_send_peer_review_reminders_rejects_fenced_custom_message(self):
+    async def test_send_peer_review_inbox_messages_reject_fenced_custom_message(self):
         from canvas_mcp.tools.messaging import register_educator_messaging_tools
 
         with patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
-            tool = _get_tool(register_educator_messaging_tools, "send_peer_review_reminders")
+            tool = _get_tool(
+                register_educator_messaging_tools,
+                "send_peer_review_inbox_messages",
+            )
             result = await tool("CS101", 42, ["101"], custom_message=self.FENCED)
 
         mock_request.assert_not_called()
@@ -1907,20 +1927,27 @@ class TestFenceLeakBackstop:
         assert result.startswith("Error")
 
     @pytest.mark.asyncio
-    async def test_reminders_reject_markers_in_composed_subject(self):
+    async def test_reminders_reject_markers_in_composed_subject(self, isolated_course_cache):
         """The assignment NAME is Canvas-authored and lands in the composed
         subject — markers there must be caught even though custom_message is
         clean."""
         from canvas_mcp.tools.messaging import register_educator_messaging_tools
 
+        isolated_course_cache.course_code_to_id_cache["CS101"] = "1"
         with patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_request:
-            mock_request.return_value = {
-                "name": self.FENCED,  # hostile assignment name
-                "html_url": "",
-            }
-            tool = _get_tool(register_educator_messaging_tools, "send_peer_review_reminders")
+            mock_request.side_effect = [
+                {"manage_grades": True},
+                {
+                    "name": self.FENCED,  # hostile assignment name
+                    "html_url": "",
+                },
+            ]
+            tool = _get_tool(
+                register_educator_messaging_tools,
+                "send_peer_review_inbox_messages",
+            )
             result = await tool("CS101", 42, ["101"], custom_message="clean text")
 
         # Only the assignment GET happened; nothing was posted, no token issued.
@@ -2214,12 +2241,12 @@ class TestRound9Surfaces:
             "canvas_mcp.core.peer_reviews.PeerReviewAnalyzer.get_completion_analytics",
             new_callable=AsyncMock,
         ) as mock_analytics, patch(
-            "canvas_mcp.core.cache.get_course_id", new_callable=AsyncMock
+            "canvas_mcp.core.cache.resolve_numeric_course_id", new_callable=AsyncMock
         ) as mock_cid, patch(
             "canvas_mcp.tools.messaging.make_canvas_request", new_callable=AsyncMock
         ) as mock_req:
             mock_analytics.return_value = analytics
-            mock_cid.return_value = "1"
+            mock_cid.return_value = ("1", None)
             mock_req.return_value = {"name": "HOSTILE NAME", "html_url": ""}
             from canvas_mcp.tools.messaging import register_educator_messaging_tools
             tool = _get_tool(register_educator_messaging_tools, "send_peer_review_followup_campaign")
@@ -2280,7 +2307,9 @@ class TestRound9Surfaces:
             "canvas_mcp.tools.accessibility.get_course_id", new_callable=AsyncMock
         ) as mock_cid:
             mock_cid.return_value = "1"
-            mock_fetch.return_value = [{"url": "p1", "title": "HOSTILE TITLE"}]
+            mock_fetch.return_value = [{
+                "url": "p1", "title": "HOSTILE TITLE", "body": "<table><th>x</th></table>",
+            }]
             mock_req.return_value = {
                 "title": "HOSTILE TITLE",
                 "body": "<table><th>x</th></table>",
@@ -2288,6 +2317,7 @@ class TestRound9Surfaces:
             tool = _get_tool(register_accessibility_tools, "scan_course_content_accessibility")
             result = await tool("CS101", content_types="pages")
         parsed = _json.loads(result)
+        assert parsed["issues"]
         for issue in parsed["issues"]:
             if issue.get("content_title"):
                 assert FENCE_TEXT_START in issue["content_title"]
@@ -2481,6 +2511,7 @@ class TestRound11Surfaces:
             "canvas_mcp.tools.assignments.get_course_id", new_callable=AsyncMock
         ) as mock_cid:
             mock_cid.return_value = "1"
+            mock_req.return_value = {"use_rubric_for_grading": True}
             tool = _get_tool(register_educator_assignment_tools, "bulk_grade_submissions")
             result = await tool(
                 "CS101", 5,

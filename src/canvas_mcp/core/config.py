@@ -22,13 +22,23 @@ VALID_HTTP_CREDENTIAL_MODES = frozenset({"request-header", "server"})
 # stays free of imports from it. Quiz-taking is deliberately absent: it is an
 # academic-integrity decision gated behind its own separate flag, not something
 # an operator can switch on by naming it in this allowlist.
-STUDENT_WRITE_TOOL_NAMES = frozenset(
-    {
-        "submit_assignment",
-        "comment_on_my_submission",
-        "mark_module_item_done",
-    }
-)
+STUDENT_WRITE_TOOL_NAMES = frozenset({
+    "submit_assignment",
+    "comment_on_my_submission",
+    "mark_module_item_done",
+    # Calendar and planner (tools/student_calendar.py). Personal state only:
+    # notes, planner check-marks and events on the caller's own calendar.
+    "create_planner_note",
+    "update_planner_note",
+    "delete_planner_note",
+    "mark_planner_item_complete",
+    "create_personal_calendar_event",
+    "delete_personal_calendar_event",
+    # Inbox (tools/student_messaging.py). Preview-then-confirm, explicit
+    # recipients only, narrower than the educator send_conversation.
+    "send_message",
+    "reply_to_conversation",
+})
 
 
 def _parse_keys(raw: str) -> frozenset[str]:
@@ -101,6 +111,40 @@ def _is_loopback(hostname: str | None) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+# Canonical checker names accepted in ACCESSIBILITY_CHECKERS, with aliases.
+ACCESSIBILITY_CHECKER_ALIASES: dict[str, str] = {
+    "ufixit": "ufixit",
+    "udoit": "ufixit",
+}
+
+
+def _parse_accessibility_checkers(raw: str) -> frozenset[str]:
+    """Normalise ACCESSIBILITY_CHECKERS to canonical checker names.
+
+    "none" (or an empty value) yields an empty set. Unknown names are dropped
+    with a warning at parse time — validate_config() only runs on the stdio
+    startup path, so deferring the warning there would lose it in HTTP mode.
+    """
+    names = [n.strip().lower() for n in raw.replace(",", " ").split() if n.strip()]
+    known: set[str] = set()
+    unknown: set[str] = set()
+    for name in names:
+        if name == "none":
+            continue
+        canonical = ACCESSIBILITY_CHECKER_ALIASES.get(name)
+        if canonical is None:
+            unknown.add(name)
+        else:
+            known.add(canonical)
+    if unknown:
+        log_warning(
+            "ACCESSIBILITY_CHECKERS names unknown checkers; they will be ignored "
+            f"(known: {', '.join(sorted(ACCESSIBILITY_CHECKER_ALIASES))}, none): "
+            f"{', '.join(sorted(unknown))}"
+        )
+    return frozenset(known)
 
 
 def _bool_env(name: str, default: bool) -> bool:
@@ -176,6 +220,30 @@ def _float_env(name: str, default: float) -> float:
     return parsed
 
 
+_DEFAULT_TS_SANDBOX_UID_GID = "65532:65532"
+_TS_SANDBOX_UID_GID_PATTERN = re.compile(r"^[0-9]{1,10}:[0-9]{1,10}$")
+
+
+def _parse_ts_sandbox_uid_gid(value: str) -> str:
+    """Return a safe numeric uid:gid for every transport startup path."""
+    if not _TS_SANDBOX_UID_GID_PATTERN.fullmatch(value):
+        log_warning(
+            "TS_SANDBOX_UID_GID should be in <uid>:<gid> numeric form; "
+            f"defaulting to '{_DEFAULT_TS_SANDBOX_UID_GID}' (got '{value}')"
+        )
+        return _DEFAULT_TS_SANDBOX_UID_GID
+
+    uid, gid = (int(part) for part in value.split(":"))
+    if uid == 0 or gid == 0:
+        log_warning(
+            "TS_SANDBOX_UID_GID must use a non-zero uid and non-zero gid; "
+            f"defaulting to '{_DEFAULT_TS_SANDBOX_UID_GID}' (got '{value}')"
+        )
+        return _DEFAULT_TS_SANDBOX_UID_GID
+
+    return value
+
+
 class Config:
     """Configuration class for Canvas MCP server."""
 
@@ -195,6 +263,9 @@ class Config:
         self.cache_ttl = _int_env("CACHE_TTL", 300)
         self.max_concurrent_requests = _int_env("MAX_CONCURRENT_REQUESTS", 10)
         self.read_file_max_size_mb = _float_env("READ_FILE_MAX_SIZE_MB", 100.0)
+
+        # Additional read API surface is an explicit operator choice (#421).
+        self.discussion_graphql_enabled = _bool_env("DISCUSSION_GRAPHQL_ENABLED", False)
 
         # Development configuration
         self.log_level = os.getenv("LOG_LEVEL", "INFO").upper()
@@ -220,8 +291,9 @@ class Config:
         self.ts_sandbox_cpu_limit = _int_env("TS_SANDBOX_CPU_LIMIT", 30)
         self.ts_sandbox_memory_limit_mb = _int_env("TS_SANDBOX_MEMORY_LIMIT_MB", 512)
         self.ts_sandbox_timeout_sec = _int_env("TS_SANDBOX_TIMEOUT_SEC", 120)
-        self.ts_sandbox_container_image = os.getenv(
-            "TS_SANDBOX_CONTAINER_IMAGE", "node:20-alpine"
+        self.ts_sandbox_container_image = os.getenv("TS_SANDBOX_CONTAINER_IMAGE", "node:20-alpine")
+        self.ts_sandbox_uid_gid = _parse_ts_sandbox_uid_gid(
+            os.getenv("TS_SANDBOX_UID_GID", _DEFAULT_TS_SANDBOX_UID_GID)
         )
 
         # Code execution is opt-in — set EXECUTE_TYPESCRIPT_ENABLED=true to
@@ -230,11 +302,23 @@ class Config:
         # operator choice, not something a default install exposes (#157).
         self.execute_typescript_enabled = _bool_env("EXECUTE_TYPESCRIPT_ENABLED", False)
 
-        # HTTP access-key gate. Comma- or whitespace-separated accepted keys;
-        # callers use Authorization: Bearer (or legacy X-MCP-Access-Key).
-        # Empty disables the app gate in request-header mode only when external
-        # auth is explicitly acknowledged. stdio ignores this entirely.
+        # Accessibility checkers available on this Canvas instance (#325).
+        # The UFIXIT/UDOIT report pipeline (fetch_ufixit_report ->
+        # parse_ufixit_violations -> format_accessibility_summary) only works
+        # where that add-on is installed; institutions without it get three
+        # tools that can never return anything. Comma- or space-separated
+        # names; "ufixit" and "udoit" are aliases. Empty or "none" registers
+        # only the add-on-free built-in scanner. Default keeps today's set.
+        self.accessibility_checkers = _parse_accessibility_checkers(
+            os.getenv("ACCESSIBILITY_CHECKERS", "ufixit")
+        )
+
+        # HTTP access-key gate (v1, multi-user). Comma- or whitespace-separated
+        # list of accepted keys; an HTTP caller must present a matching
+        # X-MCP-Access-Key header. Empty disables the gate (rely on external
+        # auth). stdio mode ignores this entirely.
         self.mcp_access_keys = _parse_keys(os.getenv("MCP_ACCESS_KEYS", ""))
+        self.mcp_auth_mode = os.getenv("MCP_AUTH_MODE", "access-key").strip().lower()
 
         # How HTTP requests obtain their Canvas API credential:
         # - request-header: each caller supplies X-Canvas-Token (multi-user)
@@ -257,11 +341,14 @@ class Config:
         # reads that for per-identity authorization + audit (the token is already
         # validated upstream). Gate behind a flag so local/stdio runs never trust
         # the spoofable X-MS-* headers. mcp_entra_allowed_oids is the allowlist of
-        # Entra object IDs permitted to use this server (empty = allow any
-        # platform-authenticated identity).
+        # Entra object IDs permitted to use this server. An empty list admits no
+        # one by itself: with ACCESS_REQUEST_ENABLED it means "overlay grants
+        # only", and admitting every tenant identity needs the explicit
+        # MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY=true (startup refuses otherwise).
         self.entra_auth_enabled = _bool_env("ENTRA_AUTH_ENABLED", False)
-        self.mcp_entra_allowed_oids = _parse_keys(
-            os.getenv("MCP_ENTRA_ALLOWED_OIDS", "")
+        self.mcp_entra_allowed_oids = _parse_keys(os.getenv("MCP_ENTRA_ALLOWED_OIDS", ""))
+        self.mcp_entra_allow_any_tenant_identity = _bool_env(
+            "MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY", False
         )
 
         # --- Self-service access-approval flow (hosted-only; off by default) ---
@@ -296,6 +383,12 @@ class Config:
         # Role-based tool filtering
         self.canvas_role = os.getenv("CANVAS_ROLE", "all").lower()
 
+        # Operator allowlist for tools with side effects (GHSA-hmr8). Kept raw:
+        # its meaning depends on the transport, so core/tool_policy.py resolves
+        # it at startup. Unset on HTTP means read-only; unset on stdio means
+        # unrestricted.
+        self.allowed_write_tools: str | None = os.getenv("ALLOWED_WRITE_TOOLS")
+
         # --- Student write tools (#170) ---
         # Campus-wide operator ceiling. Empty (the default) means NO student write
         # tool is registered, so an unlisted tool never enters the MCP tool list at
@@ -305,10 +398,6 @@ class Config:
             for name in os.getenv("STUDENT_WRITE_TOOLS", "").replace(",", " ").split()
             if name.strip()
         )
-        # Classic Quiz taking is a separate academic-integrity decision from
-        # the Tier 1 student write allowlist. Read-only quiz discovery remains
-        # registered; attempt/answer/submit tools are absent unless enabled.
-        self.quiz_taking_enabled = _bool_env("QUIZ_TAKING_ENABLED", False)
         # Per-course instructor policy. Can further restrict (never expand) the
         # operator ceiling above.
         self.course_agent_policy_enabled = _bool_env(

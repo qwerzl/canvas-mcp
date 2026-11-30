@@ -6,6 +6,7 @@ from mcp.types import ToolAnnotations
 
 from ..core.cache import get_course_code, get_course_id
 from ..core.client import fetch_all_paginated_results, make_canvas_request
+from ..core.credentials import is_http_request_active
 from ..core.csv_safety import csv_safe_cell
 from ..core.untrusted_content import fence_untrusted_inline
 from ..core.validation import validate_params
@@ -14,7 +15,7 @@ from ..core.validation import validate_params
 def register_admin_tools(mcp: FastMCP) -> None:
     """Register admin/developer MCP tools."""
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     async def get_anonymization_status() -> str:
         """Get current data anonymization status and statistics."""
         from ..core.anonymization import get_anonymization_stats
@@ -26,7 +27,7 @@ def register_admin_tools(mcp: FastMCP) -> None:
         result = "🔒 Data Anonymization Status:\n\n"
 
         if config.enable_data_anonymization:
-            result += "✅ **ANONYMIZATION ENABLED** - Student data is protected\n\n"
+            result += "✅ **ANONYMIZATION ENABLED** - Supported identity fields are masked\n\n"
             result += "📊 Session Statistics:\n"
             result += f"  • Total unique students anonymized: {stats['total_anonymized_ids']}\n"
             result += f"  • Privacy protection: {stats['privacy_status']}\n"
@@ -40,19 +41,19 @@ def register_admin_tools(mcp: FastMCP) -> None:
                         break
                 result += "\n"
 
-            result += "🛡️ **FERPA Compliance**: Data anonymized before AI processing\n"
-            result += "📍 **Data Location**: All processing happens locally on your machine\n"
+            result += "🛡️ **Privacy Control**: Supported identity fields are anonymized before tool output\n"
+            result += "📍 **Data Path**: Tool results still pass to your configured AI client\n"
 
         else:
-            result += "⚠️ **ANONYMIZATION DISABLED** - Student data is NOT protected\n\n"
-            result += "🚨 **PRIVACY RISK**: Real student names and data sent to AI\n"
-            result += "⚖️ **COMPLIANCE**: May violate FERPA requirements\n\n"
+            result += "⚠️ **ANONYMIZATION DISABLED** - Tool output may include student identifiers\n\n"
+            result += "🚨 **PRIVACY RISK**: Real student names and data may be sent to the AI client\n"
+            result += "⚖️ **COMPLIANCE**: Review your institution's FERPA and data-handling requirements\n\n"
             result += "💡 **Recommendation**: Enable anonymization in your .env file:\n"
             result += "   ENABLE_DATA_ANONYMIZATION=true\n"
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def list_groups(course_identifier: str | int) -> str:
         """List all groups and their members for a specific course.
@@ -118,7 +119,7 @@ def register_admin_tools(mcp: FastMCP) -> None:
 
         return output
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def list_users(course_identifier: str) -> str:
         """List users enrolled in a specific course.
@@ -165,7 +166,7 @@ def register_admin_tools(mcp: FastMCP) -> None:
         course_display = await get_course_code(course_id) or course_identifier
         return f"Users in Course {course_display}:\n\n" + "\n".join(users_info)
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def get_student_analytics(course_identifier: str,
                                   include_participation: bool = True,
@@ -295,7 +296,7 @@ def register_admin_tools(mcp: FastMCP) -> None:
 
         return "\n".join(lines)
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True))
     @validate_params
     async def create_student_anonymization_map(course_identifier: str | int) -> str:
         """Create a local CSV file mapping real student data to anonymous IDs for a course.
@@ -307,6 +308,12 @@ def register_admin_tools(mcp: FastMCP) -> None:
         from pathlib import Path
 
         from ..core.anonymization import generate_anonymous_id
+
+        if is_http_request_active():
+            return (
+                "Error: Creating a local identity map is only available on a local "
+                "(stdio) server. No file was written."
+            )
 
         course_id = await get_course_id(course_identifier)
 

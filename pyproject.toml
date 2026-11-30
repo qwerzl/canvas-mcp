@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "canvas-mcp"
-version = "1.9.0"
+version = "1.19.0"
 description = "A Model Context Protocol server for Canvas LMS integration"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
-    { name = "Vishal Sachdev", email = "vsachde2@illinois.edu" },
+    { name = "Vishal Sachdev", email = "vishal@illinois.edu" },
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -18,22 +18,25 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Education",
     "Topic :: Internet :: WWW/HTTP :: Dynamic Content :: Content Management System",
 ]
 keywords = ["canvas", "lms", "mcp", "claude", "education", "api"]
 dependencies = [
-    "fastmcp>=3.4.4,<4",
-    "mcp>=1.26.0,<2",
+    "fastmcp>=4.1.2,<5",
+    "mcp>=2.2,<3",
     "httpx>=0.28.1,<1",
     "python-dotenv>=1.2.2,<2",
     "pydantic>=2.13.1,<3",
-    "python-dateutil>=2.9.0,<3",
+    "python-dateutil>=2.9.0,<5",
     "uvicorn>=0.50.0,<1",
+    # Windows ships no IANA time zone database, so zoneinfo cannot resolve
+    # TIMEZONE (e.g. America/Los_Angeles) without it and dates fall back to UTC.
+    "tzdata>=2025.2; sys_platform == 'win32'",
 ]
 
 
@@ -60,7 +63,7 @@ path = "src/canvas_mcp/__init__.py"
 packages = ["src/canvas_mcp"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 88
 exclude = ["archive/"]
 
@@ -92,11 +95,11 @@ ignore = [
 "canvas_mcp.core.anonymization.anonymize_response_data".msg = "Anonymization is applied once, at the client layer (core/client.py, gated by ENABLE_DATA_ANONYMIZATION). Do not re-anonymize in tool code — see issue #179."
 
 [tool.black]
-target-version = ['py310']
+target-version = ['py311']
 line-length = 88
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true

@@ -18,13 +18,21 @@ from ..core.untrusted_content import (
     contains_fence_markers,
     fence_untrusted_inline,
 )
-from ..core.validation import validate_params
+from ..core.validation import numeric_id_error, validate_params
+from ..core.write_confirmation import (
+    ConfirmationGuard,
+    preview_with_token,
+    redeem_confirmation,
+)
+
+_DELETE_MODULE_GUARD = ConfirmationGuard(nothing_done="Nothing was deleted.")
+_DELETE_MODULE_ITEM_GUARD = ConfirmationGuard(nothing_done="Nothing was deleted.")
 
 
 def register_shared_module_tools(mcp: FastMCP) -> None:
     """Register module tools accessible to both students and educators."""
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def list_modules(
         course_identifier: str | int,
@@ -100,7 +108,7 @@ def register_shared_module_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def get_course_structure(
         course_identifier: str | int,
@@ -209,7 +217,7 @@ def register_shared_module_tools(mcp: FastMCP) -> None:
 def register_educator_module_tools(mcp: FastMCP) -> None:
     """Register educator-only module management tools."""
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=False, idempotent_hint=False))
     @validate_params
     async def create_module(
         course_identifier: str | int,
@@ -220,7 +228,11 @@ def register_educator_module_tools(mcp: FastMCP) -> None:
         prerequisite_module_ids: str | None = None,
         published: bool = True
     ) -> str:
-        """Create a new module in a course.
+        """Create a module in a course.
+
+        Modules are published by default, so the module (and any published
+        items later added to it) is visible to students on creation, subject to
+        unlock_at and prerequisites; pass published=False to build it as a draft.
 
         Args:
             course_identifier: Course code or Canvas ID
@@ -295,7 +307,7 @@ def register_educator_module_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True))
     @validate_params
     async def update_module(
         course_identifier: str | int,
@@ -319,6 +331,8 @@ def register_educator_module_tools(mcp: FastMCP) -> None:
             prerequisite_module_ids: Comma-separated prerequisite module IDs, or empty to clear
             published: Whether the module is published
         """
+        if id_error := numeric_id_error(module_id=module_id):
+            return id_error
         # Backstop for issue 239: never publish our provenance markers.
         if name is not None and contains_fence_markers(name):
             return FENCE_LEAK_ERROR
@@ -393,53 +407,65 @@ def register_educator_module_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True))
     @validate_params
     async def delete_module(
         course_identifier: str | int,
-        module_id: str | int
+        module_id: str | int,
+        confirmation_token: str | None = None
     ) -> str:
-        """Delete a module from a course.
+        """Delete a module. Two-step: preview first, then confirm with the token.
 
-        IMPORTANT: Permanently removes the module and its item associations. The actual content (pages, assignments, etc.) is NOT deleted, only the module organization.
+        Permanently removes the module and its item links. The linked content
+        (pages, assignments, files, etc.) is not deleted and stays in the course.
 
         Args:
             course_identifier: Course code or Canvas ID
             module_id: Module ID to delete
+            confirmation_token: Token from the preview call; omit to preview
         """
+        if id_error := numeric_id_error(module_id=module_id):
+            return id_error
         course_id = await get_course_id(course_identifier)
 
-        # First get module info for confirmation
         module_response = await make_canvas_request(
-            "get",
-            f"/courses/{course_id}/modules/{module_id}"
+            "get", f"/courses/{course_id}/modules/{module_id}"
         )
+        if "error" in module_response:
+            return f"Error fetching module details: {module_response['error']}"
+        module_name = module_response.get("name", "Unknown")
+        items_count = module_response.get("items_count", 0)
+        shown_name = fence_untrusted_inline(module_name, "module name")
 
-        module_name = "Unknown"
-        items_count = 0
-        if "error" not in module_response:
-            module_name = module_response.get("name", "Unknown")
-            items_count = module_response.get("items_count", 0)
+        course_display = await get_course_code(course_id) or course_identifier
+        fingerprint = _DELETE_MODULE_GUARD.fingerprint(
+            "delete_module", str(course_id), str(module_id), module_name, str(items_count)
+        )
+        if not confirmation_token:
+            preview = (
+                f"Would delete module **{shown_name}** from course {course_display}\n"
+                f"  Module ID: {module_id}\n"
+                f"  Items affected: {items_count} (items unlinked, content preserved)"
+            )
+            return preview_with_token(_DELETE_MODULE_GUARD, fingerprint, "delete_module", preview)
+        error = redeem_confirmation(_DELETE_MODULE_GUARD, confirmation_token, fingerprint)
+        if error:
+            return error
 
-        # Delete the module
         response = await make_canvas_request(
-            "delete",
-            f"/courses/{course_id}/modules/{module_id}"
+            "delete", f"/courses/{course_id}/modules/{module_id}"
         )
-
         if isinstance(response, dict) and "error" in response:
             return f"Error deleting module: {response['error']}"
 
-        course_display = await get_course_code(course_id) or course_identifier
         result = "✅ Module deleted successfully!\n\n"
-        result += f"  Deleted: **{module_name}**\n"
+        result += f"  Deleted: **{shown_name}**\n"
         result += f"  Course: {course_display}\n"
         result += f"  Module ID: {module_id}\n"
         result += f"  Items affected: {items_count} (items unlinked, content preserved)\n"
-
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=False, idempotent_hint=False))
     @validate_params
     async def add_module_item(
         course_identifier: str | int,
@@ -457,7 +483,9 @@ def register_educator_module_tools(mcp: FastMCP) -> None:
     ) -> str:
         """Add an item to a module.
 
-        IMPORTANT: content_id required for File, Discussion, Assignment, Quiz, ExternalTool. page_url required for Page. title required for SubHeader, ExternalUrl.
+        Required fields depend on item_type: content_id for File, Discussion,
+        Assignment, Quiz, and ExternalTool; page_url for Page; title for
+        SubHeader and ExternalUrl.
 
         Args:
             course_identifier: Course code or Canvas ID
@@ -473,6 +501,8 @@ def register_educator_module_tools(mcp: FastMCP) -> None:
             completion_requirement_type: One of: must_view, must_submit, must_contribute, min_score, must_mark_done
             completion_requirement_min_score: Minimum score (only for min_score type)
         """
+        if id_error := numeric_id_error(module_id=module_id):
+            return id_error
         # Backstop for issue 239: never publish our provenance markers.
         if title is not None and contains_fence_markers(title):
             return FENCE_LEAK_ERROR
@@ -588,7 +618,7 @@ def register_educator_module_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True))
     @validate_params
     async def update_module_item(
         course_identifier: str | int,
@@ -620,6 +650,8 @@ def register_educator_module_tools(mcp: FastMCP) -> None:
             published: Whether the item is published
             move_to_module_id: Move item to a different module
         """
+        if id_error := numeric_id_error(item_id=item_id, module_id=module_id):
+            return id_error
         # Backstop for issue 239: never publish our provenance markers.
         if title is not None and contains_fence_markers(title):
             return FENCE_LEAK_ERROR
@@ -704,51 +736,66 @@ def register_educator_module_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True))
     @validate_params
     async def delete_module_item(
         course_identifier: str | int,
         module_id: str | int,
-        item_id: str | int
+        item_id: str | int,
+        confirmation_token: str | None = None
     ) -> str:
-        """Remove an item from a module.
+        """Remove an item from a module. Two-step: preview first, then confirm with the token.
 
-        IMPORTANT: Only unlinks the item from the module. The actual content (page, assignment, etc.) is NOT deleted.
+        Only unlinks the item from the module; the linked content (page,
+        assignment, etc.) is not deleted.
 
         Args:
             course_identifier: Course code or Canvas ID
             module_id: Module ID containing the item
             item_id: Item ID to remove
+            confirmation_token: Token from the preview call; omit to preview
         """
+        if id_error := numeric_id_error(item_id=item_id, module_id=module_id):
+            return id_error
         course_id = await get_course_id(course_identifier)
 
-        # First get item info for confirmation
         item_response = await make_canvas_request(
-            "get",
-            f"/courses/{course_id}/modules/{module_id}/items/{item_id}"
+            "get", f"/courses/{course_id}/modules/{module_id}/items/{item_id}"
         )
+        if "error" in item_response:
+            return f"Error fetching module item details: {item_response['error']}"
+        item_title = item_response.get("title", "Unknown")
+        item_type = item_response.get("type", "Unknown")
+        shown_title = fence_untrusted_inline(item_title, "module item title")
 
-        item_title = "Unknown"
-        item_type = "Unknown"
-        if "error" not in item_response:
-            item_title = item_response.get("title", "Unknown")
-            item_type = item_response.get("type", "Unknown")
+        course_display = await get_course_code(course_id) or course_identifier
+        fingerprint = _DELETE_MODULE_ITEM_GUARD.fingerprint(
+            "delete_module_item", str(course_id), str(module_id), str(item_id), item_title, item_type
+        )
+        if not confirmation_token:
+            preview = (
+                f"Would remove **{shown_title}** ({item_type}) from module {module_id} "
+                f"in course {course_display}\n"
+                f"  Item ID: {item_id}\n"
+                "  Note: The underlying content is NOT deleted, only unlinked from this module."
+            )
+            return preview_with_token(
+                _DELETE_MODULE_ITEM_GUARD, fingerprint, "delete_module_item", preview
+            )
+        error = redeem_confirmation(_DELETE_MODULE_ITEM_GUARD, confirmation_token, fingerprint)
+        if error:
+            return error
 
-        # Delete the item
         response = await make_canvas_request(
-            "delete",
-            f"/courses/{course_id}/modules/{module_id}/items/{item_id}"
+            "delete", f"/courses/{course_id}/modules/{module_id}/items/{item_id}"
         )
-
         if isinstance(response, dict) and "error" in response:
             return f"Error deleting module item: {response['error']}"
 
-        course_display = await get_course_code(course_id) or course_identifier
         result = "✅ Module item removed successfully!\n\n"
-        result += f"  Removed: **{item_title}** ({item_type})\n"
+        result += f"  Removed: **{shown_title}** ({item_type})\n"
         result += f"  Course: {course_display}\n"
         result += f"  Module ID: {module_id}\n"
         result += f"  Item ID: {item_id}\n"
         result += "\n  Note: The underlying content was NOT deleted, only unlinked from this module.\n"
-
         return result

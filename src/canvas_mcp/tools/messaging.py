@@ -9,6 +9,7 @@ from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from ..core.client import make_canvas_request
+from ..core.tool_results import FULL_CONTENT_TOOL_META
 from ..core.untrusted_content import (
     FENCE_LEAK_ERROR,
     UNTRUSTED_NOTICE,
@@ -16,8 +17,9 @@ from ..core.untrusted_content import (
     fence_untrusted,
     fence_untrusted_fields,
 )
-from ..core.validation import validate_params
-from ..core.write_confirmation import ConfirmationGuard
+from ..core.validation import numeric_id_error, path_segment_error, validate_params
+from ..core.write_confirmation import ConfirmationGuard, redeem_confirmation
+from ..core.write_outcome import NO_WRITE_STATUSES, RequestFailure, WriteOutcome
 
 # One guard per destructive tool: each has its own signing secret and redeemed
 # set, so a token minted for one tool can never be replayed against another.
@@ -96,17 +98,6 @@ def _fence_attachments(container: Any) -> None:
 _DIRECT_USER_ID = re.compile(r"^[0-9]+$")
 
 
-def _is_single_direct_recipient(recipient_ids: list[str]) -> bool:
-    """True only for exactly one plain numeric Canvas user ID.
-
-    The Conversations API also accepts expandable aliases (``course_123``,
-    ``group_45``, section variants) that fan out to many users, so a
-    one-element list is NOT evidence of a one-person send. Anything that is
-    not a bare user ID gets the multi-recipient confirmation flow.
-    """
-    return len(recipient_ids) == 1 and bool(_DIRECT_USER_ID.match(str(recipient_ids[0])))
-
-
 def _render_bulk_messages(
     recipient_data: list[dict[str, Any]],
     subject_template: str,
@@ -166,7 +157,7 @@ def _render_bulk_messages(
 # validation/auth failures. Deliberately excludes 408 (timeout — the server
 # may have processed it), 409, 429, and every 5xx (the failure can occur
 # after the write, or a proxy can emit it while Canvas succeeded).
-_NO_WRITE_STATUSES = frozenset({400, 401, 403, 404, 422})
+_NO_WRITE_STATUSES = NO_WRITE_STATUSES
 _HTTP_ERROR_STATUS = re.compile(r"^HTTP error: (\d+)")
 
 
@@ -278,6 +269,10 @@ async def _compose_reminder(
     subject_prefix: str,
 ) -> tuple[str, str] | dict[str, Any]:
     """Build the (subject, body) of a peer-review reminder, or an error dict."""
+    if id_error := numeric_id_error(assignment_id=assignment_id):
+        return {"error": id_error.removeprefix("Error: ")}
+    if segment_error := path_segment_error("course_identifier", str(course_identifier)):
+        return {"error": segment_error}
     assignment_response = await make_canvas_request(
         "get",
         f"/courses/{course_identifier}/assignments/{assignment_id}"
@@ -312,7 +307,7 @@ Please complete your peer reviews as soon as possible to receive full participat
 def register_shared_messaging_tools(mcp: FastMCP) -> None:
     """Register messaging tools accessible to both students and educators."""
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def list_conversations(
         scope: str = "unread",
@@ -323,6 +318,10 @@ def register_shared_messaging_tools(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """
         List conversations for the current user.
+
+        Returns one page of the inbox (Canvas's default page size). `returned`
+        is how many conversations are in this response; `more_available` is
+        true when Canvas reported further pages that were not fetched.
 
         Args:
             scope: "unread", "starred", "sent", "archived", or "all"
@@ -347,48 +346,93 @@ def register_shared_messaging_tools(mcp: FastMCP) -> None:
                 params["filter[]"] = filter_ids
                 params["filter_mode"] = filter_mode
 
-            response = await make_canvas_request("get", "/conversations", params=params)
+            # One page on purpose: the inbox can be large, so the data read per
+            # call stays bounded. The next-link flag is reported instead of
+            # followed, so a partial page is never presented as the whole
+            # inbox (issue 420).
+            pagination: dict[str, str | None] = {}
+            response = await make_canvas_request(
+                "get", "/conversations", params=params, _pagination=pagination
+            )
+            more_available = bool(pagination.get("next"))
 
             if "error" in response:
                 error_response: dict[str, Any] = response
                 return error_response
 
+            # With include_all_conversation_ids, Canvas wraps the page in an
+            # object: {"conversations": [...], "conversation_ids": [...]}.
+            # Unwrap it so counting and fencing see the conversations.
+            conversation_ids: list[Any] | None = None
+            if isinstance(response, dict):
+                conversations = response.get("conversations")
+                ids = response.get("conversation_ids")
+                if isinstance(ids, list):
+                    conversation_ids = ids
+            else:
+                conversations = response
+            if not isinstance(conversations, list):
+                return {"error": "Unexpected response shape from Canvas for /conversations"}
+
             # Subjects and last-message previews are authored by whoever wrote
             # to the inbox (issue 239): fence them.
-            if isinstance(response, list):
-                for conversation in response:
+            for conversation in conversations:
+                if isinstance(conversation, dict):
                     _fence_conversation_fields(conversation)
 
-            return {
+            returned = len(conversations)
+            result: dict[str, Any] = {
                 "success": True,
                 "untrusted_content_notice": UNTRUSTED_NOTICE,
-                "conversations": response,
-                "count": len(response) if isinstance(response, list) else 0
+                "conversations": conversations,
+                "count": returned,
+                "returned": returned,
+                "more_available": more_available,
             }
+            if conversation_ids is not None:
+                # Canvas returns every matching ID here, not just this page's,
+                # so the total is knowable in this mode.
+                result["conversation_ids"] = conversation_ids
+                result["total"] = len(conversation_ids)
+            if more_available:
+                result["note"] = (
+                    f"Showing the first {returned} conversations; Canvas has more. "
+                    "Narrow with scope or filter_ids to see others."
+                )
+            return result
 
         except Exception as e:
             print(f"Error listing conversations: {str(e)}", file=sys.stderr)
             return {"error": f"Failed to list conversations: {str(e)}"}
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(
+        annotations=ToolAnnotations(read_only_hint=True), meta=FULL_CONTENT_TOOL_META
+    )
     @validate_params
     async def get_conversation_details(
         conversation_id: str | int,
-        auto_mark_read: bool = True,
         include_messages: bool = True
     ) -> dict[str, Any]:
         """
         Get detailed conversation information with messages.
 
+        Viewing never marks the conversation read; use mark_conversations_read
+        for that.
+
         Args:
             conversation_id: Conversation ID
-            auto_mark_read: Mark as read when viewed
             include_messages: Include all messages
         """
+        if id_error := numeric_id_error(conversation_id=conversation_id):
+            return {"error": id_error.removeprefix("Error: ")}
 
         try:
+            # Canvas marks a conversation read on GET unless told not to. A
+            # read tool must change nothing (GHSA-hmr8): otherwise an injected
+            # assistant could clear unread markers, for instance on its own
+            # planted message, while mark_conversations_read is disallowed.
             params = {
-                "auto_mark_as_read": auto_mark_read,
+                "auto_mark_as_read": False,
                 "include_all_conversation_ids": True
             }
 
@@ -418,7 +462,7 @@ def register_shared_messaging_tools(mcp: FastMCP) -> None:
             print(f"Error getting conversation details: {str(e)}", file=sys.stderr)
             return {"error": f"Failed to get conversation details: {str(e)}"}
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     async def get_unread_count() -> dict[str, Any]:
         """Get number of unread conversations."""
 
@@ -438,7 +482,7 @@ def register_shared_messaging_tools(mcp: FastMCP) -> None:
             print(f"Error getting unread count: {str(e)}", file=sys.stderr)
             return {"error": f"Failed to get unread count: {str(e)}"}
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=False, idempotent_hint=True))
     @validate_params
     async def mark_conversations_read(conversation_ids: list[str]) -> dict[str, Any]:
         """
@@ -481,7 +525,7 @@ def register_shared_messaging_tools(mcp: FastMCP) -> None:
 def register_educator_messaging_tools(mcp: FastMCP) -> None:
     """Register educator-only messaging tools (send, bulk, campaigns)."""
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=False, idempotent_hint=False))
     @validate_params
     async def send_conversation(
         course_identifier: str | int,
@@ -499,12 +543,12 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
         """
         Send messages to students via Canvas conversations.
 
-        Sending to ONE recipient is a single call. Sending to MULTIPLE
-        recipients is two-step: call without a confirmation_token to get a
-        preview (recipients, subject, body) plus a token; show that preview to
-        the educator, then call again with the token and identical arguments
-        to actually send. The token expires, is single-use, and is void if any
-        argument changed since the preview.
+        Every send is two-step, including to one recipient: call without a
+        confirmation_token to get a preview (recipients, subject, body) plus a
+        token; show that preview to the educator, and only after they approve
+        it call again with the token and identical arguments to actually send.
+        The token expires, is single-use, and is void if any argument changed
+        since the preview.
 
         Args:
             course_identifier: Course code or Canvas ID
@@ -517,7 +561,7 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
             mode: "sync" or "async" (use async for >100 recipients)
             force_new: Force new conversation even if one exists
             attachment_ids: Optional attachment IDs
-            confirmation_token: Token from the preview call (multi-recipient only)
+            confirmation_token: Token from the preview call
         """
 
         # Validate parameters
@@ -527,68 +571,56 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
         if validation_error:
             return {"error": validation_error}
 
-        # Fan-out sends require the preview→confirm two-step (issue 239): a
-        # prompt-injected model must not be able to message a list without a
-        # human-visible preview. "Fan-out" means anything except exactly one
-        # plain numeric user ID — a single course_/group_ alias expands
-        # server-side to many users.
-        #
-        # ANY call bearing a confirmation_token is a confirmation attempt and
-        # must be validated against it — the single-recipient exemption
-        # applies only to token-less calls. Otherwise a token issued for a
-        # fan-out could ride along on a swapped-to-one-recipient call, be
-        # silently ignored, and the message would send to the NEW recipient
-        # with no check at all.
-        if confirmation_token or not _is_single_direct_recipient(recipient_ids):
-            fingerprint = _SEND_CONVERSATION_GUARD.fingerprint(
-                str(course_identifier),
-                json.dumps(recipient_ids),
-                subject,
-                body,
-                str(group_conversation),
-                str(bulk_message),
-                context_code or "",
-                mode,
-                str(force_new),
-                json.dumps(attachment_ids or []),
-            )
-            if not confirmation_token:
-                # The preview must show EVERYTHING the token authorizes —
-                # attachments disclose files, and the delivery flags change
-                # who sees what.
-                return {
-                    "preview": True,
-                    "nothing_sent": True,
-                    "recipient_ids": recipient_ids,
-                    "subject": subject,
-                    "body": body,
-                    "attachment_ids": attachment_ids or [],
-                    "context_code": context_code or f"course_{course_identifier}",
-                    "group_conversation": group_conversation,
-                    "bulk_message": bulk_message,
-                    "mode": mode,
-                    "force_new": force_new,
-                    "confirmation_token": _SEND_CONVERSATION_GUARD.issue(fingerprint),
-                    "instructions": (
-                        "Show this preview to the educator, including any "
-                        "attachments listed. To send, call send_conversation "
-                        "again with this confirmation_token and identical "
-                        "arguments. The token is single-use and expires "
-                        "shortly."
-                    ),
-                }
-            token_error = _SEND_CONVERSATION_GUARD.check(confirmation_token, fingerprint)
-            if token_error:
-                # Burn the nonce so a swapped-then-reverted argument set cannot
-                # replay this token within its TTL.
-                _SEND_CONVERSATION_GUARD.reserve(confirmation_token)
-                return {"error": token_error, "nothing_sent": True}
-            if not _SEND_CONVERSATION_GUARD.reserve(confirmation_token):
-                return {
-                    "error": "❌ That confirmation was already used. Nothing was "
-                             "sent. Run the preview again.",
-                    "nothing_sent": True,
-                }
+        # EVERY send takes the preview→confirm two-step (issue 239,
+        # GHSA-hmr8). One-to-one messages used to go out on the first call,
+        # which let a prompt-injected model send course data to a single
+        # student with no preview at all. The token binds this exact message
+        # (recipients, content, attachments, delivery flags) to the preview;
+        # it does not prove a person approved it. That approval comes from the
+        # client's own tool-approval step, and ALLOWED_WRITE_TOOLS decides
+        # whether this tool exists at all.
+        fingerprint = _SEND_CONVERSATION_GUARD.fingerprint(
+            str(course_identifier),
+            json.dumps(recipient_ids),
+            subject,
+            body,
+            str(group_conversation),
+            str(bulk_message),
+            context_code or "",
+            mode,
+            str(force_new),
+            json.dumps(attachment_ids or []),
+        )
+        if not confirmation_token:
+            # The preview must show EVERYTHING the token authorizes —
+            # attachments disclose files, and the delivery flags change
+            # who sees what.
+            return {
+                "preview": True,
+                "nothing_sent": True,
+                "recipient_ids": recipient_ids,
+                "subject": subject,
+                "body": body,
+                "attachment_ids": attachment_ids or [],
+                "context_code": context_code or f"course_{course_identifier}",
+                "group_conversation": group_conversation,
+                "bulk_message": bulk_message,
+                "mode": mode,
+                "force_new": force_new,
+                "confirmation_token": _SEND_CONVERSATION_GUARD.issue(fingerprint),
+                "instructions": (
+                    "Show this preview to the educator, including any "
+                    "attachments listed. Only after they approve it, send "
+                    "by calling send_conversation again with this "
+                    "confirmation_token and identical arguments. The "
+                    "token is single-use and expires "
+                    "shortly."
+                ),
+            }
+        claimed = _SEND_CONVERSATION_GUARD.claim(confirmation_token, fingerprint)
+        if isinstance(claimed, str):
+            return {"error": claimed, "nothing_sent": True}
+        claim = claimed
 
         try:
             result = await _post_conversation(
@@ -603,26 +635,17 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
                 force_new,
                 attachment_ids,
             )
-            if (
-                "error" in result
-                and confirmation_token
-                and not _is_single_direct_recipient(recipient_ids)
-                and _definitely_not_sent(result["error"])
-            ):
-                # Canvas provably rejected the POST, so nothing was sent —
-                # hand the claim back rather than forcing a fresh preview to
-                # retry. Ambiguous transport failures (a timeout can land
-                # AFTER Canvas accepted the send) keep the claim so a retry
-                # cannot double-send.
-                _SEND_CONVERSATION_GUARD.release(confirmation_token)
+            if claim is not None:
+                claim.finish(result.outcome if isinstance(result, RequestFailure)
+                             else WriteOutcome.MAY_HAVE_WRITTEN)
             return result
         except Exception as e:
             print(f"Error sending conversation: {str(e)}", file=sys.stderr)
             return {"error": f"Failed to send conversation: {str(e)}"}
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=False, idempotent_hint=False))
     @validate_params
-    async def send_peer_review_reminders(
+    async def send_peer_review_inbox_messages(
         course_identifier: str | int,
         assignment_id: str | int,
         recipient_ids: list[str],
@@ -632,12 +655,15 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
         confirmation_token: str | None = None
     ) -> dict[str, Any]:
         """
-        Send peer review completion reminders to specific students.
+        Send direct Canvas Inbox messages about incomplete peer reviews.
+
+        This sends ordinary Canvas conversation messages. It does not invoke
+        Canvas's native peer-review reminder action.
 
         Two-step by design. Call it without a confirmation_token to get a
         preview (recipients, composed subject and body) plus a token; show
-        that preview to the educator, then call again with the token and
-        identical arguments to actually send.
+        that preview to the educator, and only after they approve it call again
+        with the token and identical arguments to actually send.
 
         Args:
             course_identifier: Course code or Canvas ID
@@ -648,6 +674,8 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
             subject_prefix: Prefix for message subject
             confirmation_token: Token from the preview call; omit to preview
         """
+        if id_error := numeric_id_error(assignment_id=assignment_id):
+            return {"error": id_error.removeprefix("Error: "), "nothing_sent": True}
 
         if not recipient_ids:
             return {"error": "recipient_ids cannot be empty"}
@@ -656,9 +684,45 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
         if custom_message and contains_fence_markers(custom_message):
             return {"error": FENCE_LEAK_ERROR}
 
+        dispatch_started = False
         try:
+            from ..core.cache import get_course_id
+
+            course_id = await get_course_id(course_identifier)
+            permissions = await make_canvas_request(
+                "get",
+                f"/courses/{course_id}/permissions",
+                params={"permissions[]": "manage_grades"},
+            )
+            if (
+                isinstance(permissions, dict)
+                and "error" not in permissions
+                and permissions.get("manage_grades") is False
+            ):
+                return {
+                    "error": (
+                        "This Canvas token does not have the manage grades "
+                        "permission required to message students about peer "
+                        "review completion. Nothing was sent."
+                    ),
+                    "nothing_sent": True,
+                }
+            if (
+                not isinstance(permissions, dict)
+                or "error" in permissions
+                or permissions.get("manage_grades") is not True
+            ):
+                return {
+                    "error": (
+                        "Could not verify the manage grades permission required "
+                        "to message students about peer review completion. "
+                        "Nothing was sent."
+                    ),
+                    "nothing_sent": True,
+                }
+
             composed = await _compose_reminder(
-                course_identifier, assignment_id, custom_message,
+                course_id, assignment_id, custom_message,
                 include_assignment_link, subject_prefix,
             )
             if isinstance(composed, dict):
@@ -680,7 +744,7 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
             # rename (which changes the subject/body) between preview and
             # confirm voids the token rather than sending unshown text.
             fingerprint = _REMINDER_GUARD.fingerprint(
-                str(course_identifier),
+                str(course_id),
                 str(assignment_id),
                 json.dumps(recipient_ids),
                 subject,
@@ -694,38 +758,33 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
                 return {
                     "preview": True,
                     "nothing_sent": True,
+                    "delivery": "Direct Canvas Inbox messages",
                     "recipient_ids": recipient_ids,
                     "subject": fence_untrusted(subject, "reminder subject"),
                     "body": fence_untrusted(body, "reminder body"),
                     "confirmation_token": _REMINDER_GUARD.issue(fingerprint),
                     "instructions": (
-                        "Show this preview to the educator. To send, call "
-                        "send_peer_review_reminders again with this "
+                        "Show this direct Canvas Inbox message preview to the "
+                        "educator. Only after they approve it, send by calling "
+                        "send_peer_review_inbox_messages again with this "
                         "confirmation_token and identical arguments. The token "
                         "is single-use and expires shortly."
                     ),
                 }
 
-            token_error = _REMINDER_GUARD.check(confirmation_token, fingerprint)
+            token_error = redeem_confirmation(_REMINDER_GUARD, confirmation_token, fingerprint)
             if token_error:
-                # Burn the nonce so a revert within the TTL cannot replay it.
-                _REMINDER_GUARD.reserve(confirmation_token)
                 return {"error": token_error, "nothing_sent": True}
-            if not _REMINDER_GUARD.reserve(confirmation_token):
-                return {
-                    "error": "❌ That confirmation was already used. Nothing was "
-                             "sent. Run the preview again.",
-                    "nothing_sent": True,
-                }
 
+            dispatch_started = True
             result = await _post_conversation(
-                course_identifier,
+                course_id,
                 recipient_ids,
                 subject,
                 body,
                 group_conversation=True,
                 bulk_message=True,
-                context_code=f"course_{course_identifier}",
+                context_code=f"course_{course_id}",
                 mode="sync",
                 force_new=False,
                 attachment_ids=None,
@@ -739,10 +798,17 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
             return result
 
         except Exception as e:
-            print(f"Error sending peer review reminders: {str(e)}", file=sys.stderr)
-            return {"error": f"Failed to send peer review reminders: {str(e)}"}
+            print(f"Error sending peer review Inbox messages: {str(e)}", file=sys.stderr)
+            detail = f"Failed to send Canvas Inbox messages: {str(e)}"
+            if dispatch_started:
+                detail += " Delivery is uncertain. Check Canvas Inbox before retrying."
+            return {
+                "error": detail,
+                "nothing_sent": not dispatch_started,
+                "delivery_uncertain": dispatch_started,
+            }
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=False, idempotent_hint=False))
     @validate_params
     async def send_bulk_messages_from_list(
         course_identifier: str | int,
@@ -758,8 +824,8 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
 
         Two-step by design. Call it without a confirmation_token to get a
         preview (recipient count, rendered sample message) plus a token; show
-        that preview to the educator, then call again with the token AND
-        identical arguments to actually send. The token expires, is
+        that preview to the educator, and only after they approve it call again
+        with the token AND identical arguments to actually send. The token expires, is
         single-use, and is void if any argument changed since the preview.
 
         Args:
@@ -818,8 +884,9 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
                 "messages": rendered,
                 "confirmation_token": token,
                 "instructions": (
-                    "Show ALL of these rendered messages to the educator. To "
-                    "send, call send_bulk_messages_from_list again with this "
+                    "Show ALL of these rendered messages to the educator. "
+                    "Only after they approve them, send by calling "
+                    "send_bulk_messages_from_list again with this "
                     "confirmation_token and identical arguments. The token is "
                     "single-use and expires shortly."
                 ),
@@ -906,7 +973,7 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
             print(f"Error sending bulk messages: {str(e)}", file=sys.stderr)
             return {"error": f"Failed to send bulk messages: {str(e)}"}
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=False, idempotent_hint=False))
     @validate_params
     async def send_peer_review_followup_campaign(
         course_identifier: str | int,
@@ -918,8 +985,8 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
 
         Two-step by design. Call it without a confirmation_token to get the
         analytics plus a preview of who would receive urgent vs gentle
-        reminders and a token; show that to the educator, then call again
-        with the token to actually send. The token is void if the completion
+        reminders and a token; show that to the educator, and only after they
+        approve it call again with the token to actually send. The token is void if the completion
         analytics shifted in between.
 
         Args:
@@ -929,11 +996,14 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
         """
 
         try:
-            # First, get peer review completion analytics using the Canvas API
-            from ..core.cache import get_course_id
+            # Resolve once for analytics, message composition, confirmation,
+            # and Canvas's numeric course context.
+            from ..core.cache import resolve_numeric_course_id
             from ..core.peer_reviews import PeerReviewAnalyzer
 
-            course_id = await get_course_id(course_identifier)
+            course_id, course_error = await resolve_numeric_course_id(course_identifier)
+            if course_id is None:
+                return {"error": course_error, "nothing_sent": True}
             analyzer = PeerReviewAnalyzer()
 
             analytics_result = await analyzer.get_completion_analytics(
@@ -1005,8 +1075,11 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
 
             composed_batches: list[dict[str, Any]] = []
             for label, ids, message, prefix in batch_specs:
+                # course_id, not course_identifier: _compose_reminder builds
+                # /courses/<x>/assignments/<id> from it, and Canvas only accepts
+                # a numeric id there. The raw course code would 404.
                 composed = await _compose_reminder(
-                    course_identifier, assignment_id, message, True, prefix
+                    course_id, assignment_id, message, True, prefix
                 )
                 if isinstance(composed, dict):
                     return composed
@@ -1046,6 +1119,7 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
             if composed_batches:
                 fingerprint = _CAMPAIGN_GUARD.fingerprint(
                     str(course_identifier),
+                    course_id,
                     str(assignment_id),
                     json.dumps(sorted(urgent_ids)),
                     json.dumps(sorted(partial_ids)),
@@ -1077,50 +1151,48 @@ def register_educator_messaging_tools(mcp: FastMCP) -> None:
                         "confirmation_token": _CAMPAIGN_GUARD.issue(fingerprint),
                         "instructions": (
                             "Show this plan — recipients AND the rendered "
-                            "message of every batch — to the educator. To "
-                            "send, call send_peer_review_followup_campaign "
+                            "message of every batch — to the educator. Only "
+                            "after they approve it, send by calling "
+                            "send_peer_review_followup_campaign "
                             "again with this confirmation_token. The token is "
                             "single-use, expires shortly, and is void if the "
                             "completion analytics or the composed messages "
                             "changed."
                         ),
                     }
-                token_error = _CAMPAIGN_GUARD.check(confirmation_token, fingerprint)
+                token_error = redeem_confirmation(_CAMPAIGN_GUARD, confirmation_token, fingerprint)
                 if token_error:
-                    # A mismatch means the plan or composed text changed since
-                    # the preview. Burn the nonce so a revert within the TTL
-                    # (analytics bouncing back, assignment renamed and renamed
-                    # again) cannot let this same token pass and send — exactly
-                    # as the empty-plan branch above already does.
-                    _CAMPAIGN_GUARD.reserve(confirmation_token)
                     return {"error": token_error, "nothing_sent": True}
-                if not _CAMPAIGN_GUARD.reserve(confirmation_token):
-                    return {
-                        "error": "❌ That confirmation was already used. Nothing "
-                                 "was sent. Run the preview again.",
-                        "nothing_sent": True,
-                    }
 
             # Send using the EXACT text just fingerprinted — no recomposition
             # between the token check and the POST.
             for batch in composed_batches:
                 batch_result = await _post_conversation(
-                    course_identifier,
+                    course_id,
                     batch["recipient_ids"],
                     batch["subject"],
                     batch["body"],
                     group_conversation=True,
                     bulk_message=True,
-                    context_code=f"course_{course_identifier}",
+                    context_code=f"course_{course_id}",
                     mode="sync",
                     force_new=False,
                     attachment_ids=None,
                 )
                 results["messaging_results"][batch["label"]] = batch_result
 
-            # Summary
-            urgent_sent = len(results["messaging_results"].get("urgent", {}).get("sent", []))
-            partial_sent = len(results["messaging_results"].get("partial", {}).get("sent", []))
+            # _post_conversation acknowledges a whole recipient batch; it does
+            # not return the per-recipient "sent" list used by the bulk tool.
+            confirmed_counts = {
+                batch["label"]: len(batch["recipient_ids"])
+                if results["messaging_results"][batch["label"]].get("success") is True else 0
+                for batch in composed_batches
+            }
+            urgent_sent = confirmed_counts.get("urgent", 0)
+            partial_sent = confirmed_counts.get("partial", 0)
+            results["success"] = all(
+                result.get("success") is True for result in results["messaging_results"].values()
+            )
 
             results["summary"] = {
                 "students_needing_urgent_reminders": len(no_reviews),

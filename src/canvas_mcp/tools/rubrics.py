@@ -4,6 +4,7 @@ import ast
 import asyncio
 import csv
 import json
+import math
 from io import StringIO
 from typing import Any
 
@@ -13,13 +14,24 @@ from mcp.types import ToolAnnotations
 from ..core.cache import get_course_code, get_course_id
 from ..core.client import fetch_all_paginated_results, make_canvas_request
 from ..core.dates import format_date, truncate_text
+from ..core.tool_results import FULL_CONTENT_TOOL_META
 from ..core.untrusted_content import (
     FENCE_LEAK_ERROR,
     contains_fence_markers,
+    fence_untrusted,
     fence_untrusted_inline,
 )
-from ..core.validation import validate_params
-from ..core.write_confirmation import unconfirmed_write_warning
+from ..core.validation import coerce_canvas_id, numeric_id_error, validate_params
+from ..core.write_confirmation import (
+    ConfirmationGuard,
+    preview_with_token,
+    redeem_confirmation,
+    unconfirmed_write_warning,
+)
+
+_RUBRIC_UPDATE_GUARD = ConfirmationGuard(
+    nothing_done="Nothing was updated.",
+)
 
 
 def preprocess_criteria_string(criteria_string: str) -> str:
@@ -152,6 +164,380 @@ def validate_rubric_criteria(criteria_json: str) -> dict[str, Any]:
     return criteria
 
 
+def validate_rubric_update_criteria(
+    criteria_json: str,
+    current_criteria: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate a full rubric replacement without permitting ID churn.
+
+    Canvas replaces the complete criteria array on update. Missing criterion or
+    rating IDs can silently mint new IDs and orphan existing assessment data, so
+    updates require an exact, ID-keyed copy of the current structure.
+    """
+    criteria = validate_rubric_criteria(criteria_json)
+    if not criteria:
+        raise ValueError("criteria must contain at least one criterion")
+
+    current_by_id: dict[str, dict[str, Any]] = {}
+    for criterion in current_criteria:
+        criterion_id = criterion.get("id")
+        if criterion_id is None:
+            raise ValueError("Canvas returned a criterion without an ID")
+        criterion_id_str = str(criterion_id)
+        if criterion_id_str in current_by_id:
+            raise ValueError(
+                f"Canvas returned duplicate criterion ID {criterion_id_str!r}"
+            )
+        current_by_id[criterion_id_str] = criterion
+
+    if set(criteria) != set(current_by_id):
+        raise ValueError(
+            "criteria must include the complete existing criterion ID set; "
+            "adding or removing criteria is not supported by this guarded tool"
+        )
+
+    for criterion_id, proposed in criteria.items():
+        if str(proposed.get("id", "")) != criterion_id:
+            raise ValueError(
+                f"criterion {criterion_id} must include id={criterion_id!r}"
+            )
+        if not isinstance(proposed.get("description"), str):
+            raise ValueError(
+                f"criterion {criterion_id} description must be a string"
+            )
+
+        # These Canvas flags affect scoring/range behavior but are not editable
+        # through this deliberately narrow tool. Carry them forward so a text
+        # or points edit cannot silently reset existing behavior.
+        for field in ("criterion_use_range", "ignore_for_scoring"):
+            if field in current_by_id[criterion_id]:
+                proposed[field] = current_by_id[criterion_id][field]
+        if "long_description" not in proposed:
+            proposed["long_description"] = (
+                current_by_id[criterion_id].get("long_description") or ""
+            )
+        if not isinstance(proposed["long_description"], str):
+            raise ValueError(
+                f"criterion {criterion_id} long_description must be a string"
+            )
+
+        ratings = proposed.get("ratings")
+        if not isinstance(ratings, dict):
+            raise ValueError(
+                f"criterion {criterion_id} ratings must be an ID-keyed object"
+            )
+
+        current_ratings = current_by_id[criterion_id].get("ratings", [])
+        current_rating_by_id: dict[str, dict[str, Any]] = {}
+        for rating in current_ratings:
+            rating_id = rating.get("id") if isinstance(rating, dict) else None
+            if rating_id is None:
+                raise ValueError(
+                    f"Canvas returned a rating without an ID in criterion {criterion_id}"
+                )
+            rating_id_str = str(rating_id)
+            if rating_id_str in current_rating_by_id:
+                raise ValueError(
+                    f"Canvas returned duplicate rating ID {rating_id_str!r} "
+                    f"in criterion {criterion_id}"
+                )
+            current_rating_by_id[rating_id_str] = rating
+
+        if set(ratings) != set(current_rating_by_id):
+            raise ValueError(
+                f"criterion {criterion_id} must include the complete existing "
+                "rating ID set; adding or removing ratings is not supported"
+            )
+        for rating_id, rating in ratings.items():
+            if str(rating.get("id", "")) != rating_id:
+                raise ValueError(
+                    f"rating {rating_id} in criterion {criterion_id} must include "
+                    f"id={rating_id!r}"
+                )
+            if not isinstance(rating.get("description"), str):
+                raise ValueError(
+                    f"rating {rating_id} in criterion {criterion_id} "
+                    "description must be a string"
+                )
+            if "long_description" not in rating:
+                rating["long_description"] = (
+                    current_rating_by_id[rating_id].get("long_description") or ""
+                )
+            if not isinstance(rating["long_description"], str):
+                raise ValueError(
+                    f"rating {rating_id} in criterion {criterion_id} "
+                    "long_description must be a string"
+                )
+
+    ordered_criteria: dict[str, Any] = {}
+    for current_criterion in current_criteria:
+        criterion_id = str(current_criterion["id"])
+        proposed = criteria[criterion_id]
+        proposed_ratings = proposed["ratings"]
+        proposed["ratings"] = {
+            str(current_rating["id"]): proposed_ratings[str(current_rating["id"])]
+            for current_rating in current_criterion.get("ratings", [])
+        }
+        ordered_criteria[criterion_id] = proposed
+
+    return ordered_criteria
+
+
+def _rubric_update_state(
+    response: Any,
+    rubric_id: str,
+    rubric_association_id: str,
+) -> dict[str, Any]:
+    """Return the current guarded state or raise when identity is ambiguous."""
+    if not isinstance(response, dict) or "error" in response:
+        detail = (
+            response.get("error") if isinstance(response, dict) else "invalid response"
+        )
+        raise ValueError(f"could not fetch the rubric: {detail}")
+    if str(response.get("id")) != rubric_id:
+        raise ValueError("Canvas returned a different rubric ID")
+    if response.get("read_only") is True:
+        raise ValueError("this rubric is read-only")
+
+    criteria = response.get("data")
+    if not isinstance(criteria, list) or not criteria:
+        raise ValueError("Canvas returned no complete rubric criteria")
+
+    associations = response.get("associations")
+    if not isinstance(associations, list):
+        raise ValueError("Canvas returned no association data")
+    matches = [
+        association
+        for association in associations
+        if isinstance(association, dict)
+        and str(association.get("id")) == rubric_association_id
+        and str(association.get("rubric_id")) == rubric_id
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            "the requested rubric association was not returned exactly once"
+        )
+
+    return {
+        "id": response.get("id"),
+        "title": response.get("title"),
+        "free_form_criterion_comments": response.get("free_form_criterion_comments"),
+        "data": criteria,
+        "association": matches[0],
+    }
+
+
+def _rubric_update_fingerprint(
+    current: dict[str, Any],
+    title: str,
+    criteria: dict[str, Any],
+    free_form_criterion_comments: bool,
+) -> str:
+    return _RUBRIC_UPDATE_GUARD.fingerprint(
+        json.dumps(current, sort_keys=True, separators=(",", ":"), default=str),
+        title,
+        json.dumps(criteria, sort_keys=True, separators=(",", ":"), default=str),
+        "1" if free_form_criterion_comments else "0",
+    )
+
+
+def _render_rubric_update_preview(
+    current: dict[str, Any],
+    title: str,
+    criteria: dict[str, Any],
+    free_form_criterion_comments: bool,
+) -> str:
+    lines = [
+        f"Rubric ID: {current['id']}",
+        f"Association ID: {current['association']['id']}",
+        f"Current title: {fence_untrusted_inline(str(current.get('title') or ''), 'rubric title')}",
+        f"New title: {title}",
+        "Replacement criteria (complete ID-preserving set):",
+    ]
+    current_criteria = {str(item["id"]): item for item in current["data"]}
+    for criterion_id, criterion in criteria.items():
+        lines.append(
+            f"- {criterion_id}: {criterion['description']} ({float(criterion['points']):g} pts)"
+        )
+        previous = current_criteria[criterion_id]
+        lines.append("  Current long description: " + fence_untrusted(
+            previous.get("long_description") or "(empty)", "criterion long description"
+        ))
+        lines.append("  New long description: " + fence_untrusted(
+            criterion.get("long_description") or "(empty)", "proposed criterion long description"
+        ) if criterion.get("long_description") else "  New long description: (empty)")
+        for field in ("criterion_use_range", "ignore_for_scoring"):
+            if field in criterion:
+                lines.append(f"  {field} (preserved): {criterion[field]}")
+        current_ratings = {str(item["id"]): item for item in previous["ratings"]}
+        for rating_id, rating in criterion["ratings"].items():
+            lines.append(
+                f"  - {rating_id}: {rating['description']} "
+                f"({float(rating['points']):g} pts)"
+            )
+            lines.append("    Current long description: " + fence_untrusted(
+                current_ratings[rating_id].get("long_description") or "(empty)",
+                "rating long description",
+            ))
+            lines.append("    New long description: " + fence_untrusted(
+                rating["long_description"], "proposed rating long description"
+            ) if rating.get("long_description") else "    New long description: (empty)")
+    lines.append("Assignment points possible: preserved")
+    lines.append(
+        "Free-form criterion comments: "
+        + ("enabled" if free_form_criterion_comments else "disabled")
+    )
+    return "\n".join(lines)
+
+
+def build_rubric_update_form_data(
+    title: str,
+    criteria: dict[str, Any],
+    rubric_association_id: str,
+    free_form_criterion_comments: bool,
+) -> dict[str, str]:
+    """Encode a full ID-preserving rubric replacement for Canvas."""
+    form_data = {
+        "rubric_association_id": rubric_association_id,
+        "rubric[skip_updating_points_possible]": "1",
+        "rubric[title]": title,
+        "rubric[free_form_criterion_comments]": (
+            "1" if free_form_criterion_comments else "0"
+        ),
+    }
+    for criterion_index, (criterion_id, criterion) in enumerate(criteria.items()):
+        prefix = f"rubric[criteria][{criterion_index}]"
+        form_data[f"{prefix}[id]"] = criterion_id
+        form_data[f"{prefix}[description]"] = str(criterion["description"])
+        form_data[f"{prefix}[long_description]"] = str(
+            criterion.get("long_description") or ""
+        )
+        form_data[f"{prefix}[points]"] = str(float(criterion["points"]))
+        for field in ("criterion_use_range", "ignore_for_scoring"):
+            if field in criterion:
+                form_data[f"{prefix}[{field}]"] = "1" if criterion[field] else "0"
+
+        for rating_index, (rating_id, rating) in enumerate(
+            criterion["ratings"].items()
+        ):
+            rating_prefix = f"{prefix}[ratings][{rating_index}]"
+            form_data[f"{rating_prefix}[id]"] = rating_id
+            form_data[f"{rating_prefix}[description]"] = str(rating["description"])
+            form_data[f"{rating_prefix}[long_description]"] = str(
+                rating.get("long_description") or ""
+            )
+            form_data[f"{rating_prefix}[points]"] = str(float(rating["points"]))
+    return form_data
+
+
+def _update_response_has_expected_identity(
+    response: Any,
+    rubric_id: str,
+    rubric_association_id: str,
+) -> bool:
+    if not isinstance(response, dict):
+        return False
+    rubric = response.get("rubric")
+    association = response.get("rubric_association")
+    return (
+        isinstance(rubric, dict)
+        and str(rubric.get("id")) == rubric_id
+        and isinstance(association, dict)
+        and str(association.get("id")) == rubric_association_id
+        and str(association.get("rubric_id")) == rubric_id
+    )
+
+
+def _rubric_matches_requested_update(
+    current: dict[str, Any],
+    title: str,
+    criteria: dict[str, Any],
+    free_form_criterion_comments: bool,
+) -> bool:
+    if current.get("title") != title:
+        return False
+    if (
+        bool(current.get("free_form_criterion_comments"))
+        != free_form_criterion_comments
+    ):
+        return False
+
+    returned = {
+        str(criterion.get("id")): criterion
+        for criterion in current["data"]
+        if isinstance(criterion, dict) and criterion.get("id") is not None
+    }
+    if len(returned) != len(current["data"]) or set(returned) != set(criteria):
+        return False
+    try:
+        for criterion_id, requested in criteria.items():
+            actual = returned[criterion_id]
+            if actual.get("description") != requested.get("description"):
+                return False
+            if (actual.get("long_description") or "") != (
+                requested.get("long_description") or ""
+            ):
+                return False
+            for field in ("criterion_use_range", "ignore_for_scoring"):
+                if field in requested and bool(actual.get(field)) != bool(
+                    requested[field]
+                ):
+                    return False
+            actual_points = actual.get("points")
+            requested_points = requested.get("points")
+            if (
+                actual_points is None
+                or requested_points is None
+                or not math.isclose(
+                    float(actual_points),
+                    float(requested_points),
+                    rel_tol=1e-9,
+                    abs_tol=1e-6,
+                )
+            ):
+                return False
+
+            raw_actual_ratings = actual.get("ratings")
+            if not isinstance(raw_actual_ratings, list):
+                return False
+            actual_ratings = {
+                str(rating.get("id")): rating
+                for rating in raw_actual_ratings
+                if isinstance(rating, dict) and rating.get("id") is not None
+            }
+            requested_ratings = requested["ratings"]
+            if len(actual_ratings) != len(raw_actual_ratings) or set(
+                actual_ratings
+            ) != set(requested_ratings):
+                return False
+            for rating_id, requested_rating in requested_ratings.items():
+                actual_rating = actual_ratings[rating_id]
+                if actual_rating.get("description") != requested_rating.get(
+                    "description"
+                ):
+                    return False
+                if (actual_rating.get("long_description") or "") != (
+                    requested_rating.get("long_description") or ""
+                ):
+                    return False
+                actual_rating_points = actual_rating.get("points")
+                requested_rating_points = requested_rating.get("points")
+                if (
+                    actual_rating_points is None
+                    or requested_rating_points is None
+                    or not math.isclose(
+                        float(actual_rating_points),
+                        float(requested_rating_points),
+                        rel_tol=1e-9,
+                        abs_tol=1e-6,
+                    )
+                ):
+                    return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
 def format_rubric_response(response: dict[str, Any]) -> str:
     """Format Canvas API rubric response into readable text.
 
@@ -197,58 +583,42 @@ def format_rubric_response(response: dict[str, Any]) -> str:
         return result
 
 
-def build_criteria_structure(criteria: dict[str, Any]) -> dict[str, Any]:
-    """Build Canvas API-compatible criteria structure.
+def rubric_grade_is_confirmed(
+    assignment: dict[str, Any], assessment: dict[str, Any], response: dict[str, Any]
+) -> bool:
+    """Confirm the returned score for a complete rubric, excluding outcome-only criteria.
 
-    Args:
-        criteria: Validated criteria dictionary
-
-    Returns:
-        Canvas API-compatible criteria structure
+    Partial assessments or missing rubric metadata cannot establish the expected
+    score. A matching score confirms the outcome, not a change or publication.
     """
-    # Canvas expects criteria as a flat dictionary with string keys
-    formatted_criteria = {}
+    criteria = assignment.get("rubric")
+    if not isinstance(criteria, list) or not criteria:
+        return False
+    try:
+        ids = {str(c["id"]) for c in criteria}
+        if ids != set(assessment):
+            return False
+        expected = sum(
+            float(assessment[str(c["id"])]["points"])
+            for c in criteria if not c.get("ignore_for_scoring", False)
+        )
+        score = response.get("score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            return False
+        return (
+            response.get("grade") is not None
+            and math.isfinite(expected) and math.isfinite(score)
+            and math.isclose(score, expected, rel_tol=1e-9, abs_tol=1e-6)
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
 
-    for criterion_key, criterion_data in criteria.items():
-        formatted_criteria[str(criterion_key)] = {
-            "description": criterion_data["description"],
-            "points": float(criterion_data["points"]),
-            "long_description": criterion_data.get("long_description", "")
-        }
 
-        # Handle ratings if present
-        if "ratings" in criterion_data:
-            ratings = criterion_data["ratings"]
-
-            # Canvas API expects ratings as an array, not object
-            # Convert from object format to array format
-            formatted_ratings = []
-
-            # Sort ratings by points (highest to lowest) for consistent ordering
-            if isinstance(ratings, dict):
-                # Convert object-style ratings to array
-                rating_items = []
-                for _rating_key, rating_data in ratings.items():
-                    rating_items.append({
-                        "description": rating_data["description"],
-                        "points": float(rating_data["points"]),
-                        "long_description": rating_data.get("long_description", "")
-                    })
-                # Sort by points descending
-                rating_items.sort(key=lambda x: x["points"], reverse=True)
-                formatted_ratings = rating_items
-            elif isinstance(ratings, list):
-                # Already in array format, just ensure proper typing
-                for rating_data in ratings:
-                    formatted_ratings.append({
-                        "description": rating_data["description"],
-                        "points": float(rating_data["points"]),
-                        "long_description": rating_data.get("long_description", "")
-                    })
-
-            formatted_criteria[str(criterion_key)]["ratings"] = formatted_ratings
-
-    return formatted_criteria
+RUBRIC_GRADE_UNCONFIRMED = (
+    "Rubric grade unconfirmed: the assessment may have been saved, but Canvas's "
+    "returned grade/score could not be verified against the complete rubric. "
+    "Check the submission in Canvas before retrying. No explicit grade was forced."
+)
 
 
 def build_rubric_assessment_form_data(
@@ -310,8 +680,9 @@ def build_rubric_create_form_data(
 ) -> dict[str, str]:
     """Build bracket-notation form data for Canvas rubric creation API.
 
-    Canvas POST /courses/:id/rubrics requires bracket-notation form data
-    (not JSON body).  This function produces the flat key/value dict that
+    Canvas POST /courses/:id/rubrics expects indexed hashes for criteria and
+    nested ratings. This function encodes them as bracket-notation form data,
+    producing the flat key/value dict that
     ``make_canvas_request`` sends when ``use_form_data=True``.
 
     Args:
@@ -515,7 +886,9 @@ async def _ensure_course_bookmark(response: Any, course_id: str | int) -> str:
 def register_rubric_tools(mcp: FastMCP) -> None:
     """Register all rubric-related MCP tools."""
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(
+        annotations=ToolAnnotations(read_only_hint=True), meta=FULL_CONTENT_TOOL_META
+    )
     @validate_params
     async def get_rubric(course_identifier: str | int,
                          rubric_id: str | int | None = None,
@@ -530,6 +903,8 @@ def register_rubric_tools(mcp: FastMCP) -> None:
             rubric_id: Canvas rubric ID (direct lookup)
             assignment_id: Canvas assignment ID (get rubric attached to assignment)
         """
+        if id_error := numeric_id_error(assignment_id=assignment_id, rubric_id=rubric_id):
+            return id_error
         if rubric_id is None and assignment_id is None:
             return (
                 "Error: You must provide either rubric_id or assignment_id.\n\n"
@@ -569,6 +944,32 @@ def register_rubric_tools(mcp: FastMCP) -> None:
             result += f"Reusable: {'Yes' if reusable else 'No'}\n"
             result += f"Read Only: {'Yes' if read_only else 'No'}\n"
 
+            associations = response.get("associations", [])
+            if associations:
+                result += "Rubric Associations:\n"
+                for association in associations:
+                    if not isinstance(association, dict):
+                        continue
+                    result += (
+                        f"  Rubric Association ID: {association.get('id', 'N/A')}\n"
+                    )
+                    association_type = str(
+                        association.get("association_type", "Unknown")
+                    )
+                    association_label = (
+                        "Assignment ID"
+                        if association_type == "Assignment"
+                        else "Associated Object ID"
+                    )
+                    result += (
+                        f"  {association_label}: "
+                        f"{association.get('association_id', 'N/A')}\n"
+                    )
+                    result += (
+                        "  Association Type: "
+                        f"{fence_untrusted_inline(association_type, 'rubric association type')}\n"
+                    )
+
             if data:
                 result += f"Number of Criteria: {len(data)}\n\n"
                 result += "Criteria and Ratings:\n"
@@ -586,7 +987,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
                     result += f"  Points: {points}\n"
 
                     if long_description and long_description != description:
-                        result += f"  Description: {fence_untrusted_inline(truncate_text(long_description, 200), 'rubric criterion description')}\n"
+                        result += f"  Description:\n{fence_untrusted(long_description, 'rubric criterion description')}\n"
 
                     if ratings:
                         sorted_ratings = sorted(ratings, key=lambda x: x.get("points", 0), reverse=True)
@@ -598,7 +999,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
                             rating_long_desc = rating.get("long_description", "")
                             if rating_long_desc and rating_long_desc != rating_desc:
-                                result += f"    {fence_untrusted_inline(truncate_text(rating_long_desc, 100), 'rubric rating description')}\n"
+                                result += f"{fence_untrusted(rating_long_desc, 'rubric rating description')}\n"
 
                     result += "\n"
             else:
@@ -661,7 +1062,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
             result += f"  Points: {points}\n"
 
             if long_description and long_description != description:
-                result += f"  Description: {fence_untrusted_inline(truncate_text(long_description, 200), 'rubric criterion description')}\n"
+                result += f"  Description:\n{fence_untrusted(long_description, 'rubric criterion description')}\n"
 
             if ratings:
                 sorted_ratings = sorted(ratings, key=lambda x: x.get("points", 0), reverse=True)
@@ -673,7 +1074,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
                     rating_long_desc = rating.get("long_description", "")
                     if rating_long_desc and rating_long_desc != rating_desc:
-                        result += f"    {fence_untrusted_inline(truncate_text(rating_long_desc, 100), 'rubric rating description')}\n"
+                        result += f"{fence_untrusted(rating_long_desc, 'rubric rating description')}\n"
 
             total_points += points
             result += "\n"
@@ -682,7 +1083,9 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(
+        annotations=ToolAnnotations(read_only_hint=True), meta=FULL_CONTENT_TOOL_META
+    )
     @validate_params
     async def get_rubric_assessment(course_identifier: str | int,
                                              assignment_id: str | int,
@@ -694,6 +1097,8 @@ def register_rubric_tools(mcp: FastMCP) -> None:
             assignment_id: Canvas assignment ID
             user_id: Canvas user ID of the student
         """
+        if id_error := numeric_id_error(assignment_id=assignment_id, user_id=user_id):
+            return id_error
         course_id = await get_course_id(course_identifier)
         assignment_id_str = str(assignment_id)
         user_id_str = str(user_id)
@@ -796,7 +1201,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=False))
     @validate_params
     async def grade_with_rubric(course_identifier: str | int,
                               assignment_id: str | int,
@@ -805,8 +1210,8 @@ def register_rubric_tools(mcp: FastMCP) -> None:
                               comment: str | None = None) -> str:
         """Submit grades using rubric criteria.
 
-        IMPORTANT: Criterion IDs often start with underscore (e.g., "_8027").
-        Use get_rubric to find criterion/rating IDs.
+        Criterion IDs often start with an underscore (e.g., "_8027"); look
+        up criterion and rating IDs with get_rubric rather than guessing them.
         The rubric must be attached to the assignment and configured for grading (use_for_grading=true).
 
         Args:
@@ -821,6 +1226,8 @@ def register_rubric_tools(mcp: FastMCP) -> None:
                 cannot be un-sent. Never generate one that merely restates the
                 grade or narrates that grading happened.
         """
+        if id_error := numeric_id_error(assignment_id=assignment_id, user_id=user_id):
+            return id_error
         # Backstop for issue 239: a comment or criterion comment lifted from
         # fenced read output would publish our provenance markers into the
         # student-visible gradebook. Refuse before any write.
@@ -840,24 +1247,26 @@ def register_rubric_tools(mcp: FastMCP) -> None:
         assignment_check = await make_canvas_request(
             "get",
             f"/courses/{course_id}/assignments/{assignment_id_str}",
-            params={"include[]": ["rubric_settings"]}
+            params={"include[]": ["rubric", "rubric_settings"]}
         )
 
-        if "error" not in assignment_check:
-            use_rubric_for_grading = assignment_check.get("use_rubric_for_grading", False)
-            if not use_rubric_for_grading:
-                return (
-                    "⚠️  ERROR: Rubric is not configured for grading!\n\n"
-                    "The rubric exists but 'use_for_grading' is set to FALSE.\n"
-                    "Grades will NOT be saved to the gradebook.\n\n"
-                    "To fix this:\n"
-                    "1. Use get_rubric to verify rubric settings\n"
-                    "2. Use associate_rubric with use_for_grading=True\n"
-                    "3. Or configure the rubric in Canvas UI: Assignment Settings → Rubric → Use for Grading\n\n"
-                    f"Assignment: {fence_untrusted_inline(assignment_check.get('name', 'Unknown'), 'assignment name')}\n"
-                    f"Course ID: {course_id}\n"
-                    f"Assignment ID: {assignment_id}\n"
-                )
+        if "error" in assignment_check:
+            return "Error: Could not verify rubric grading settings; no assessment was submitted."
+
+        use_rubric_for_grading = assignment_check.get("use_rubric_for_grading") is True
+        if not use_rubric_for_grading:
+            return (
+                "⚠️  ERROR: Rubric is not configured for grading!\n\n"
+                "The rubric exists but 'use_for_grading' is set to FALSE.\n"
+                "Grades will NOT be saved to the gradebook.\n\n"
+                "To fix this:\n"
+                "1. Use get_rubric to verify rubric settings\n"
+                "2. Use associate_rubric with use_for_grading=True\n"
+                "3. Or configure the rubric in Canvas UI: Assignment Settings → Rubric → Use for Grading\n\n"
+                f"Assignment: {fence_untrusted_inline(assignment_check.get('name', 'Unknown'), 'assignment name')}\n"
+                f"Course ID: {course_id}\n"
+                f"Assignment ID: {assignment_id}\n"
+            )
 
         # Build form data in Canvas's expected format
         form_data = build_rubric_assessment_form_data(rubric_assessment, comment)
@@ -872,6 +1281,9 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
         if "error" in response:
             return f"Error submitting rubric grade: {response['error']}"
+
+        if not rubric_grade_is_confirmed(assignment_check, rubric_assessment, response):
+            return RUBRIC_GRADE_UNCONFIRMED
 
         # Get assignment details for confirmation
         assignment_response = await make_canvas_request(
@@ -910,7 +1322,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def list_rubrics(course_identifier: str | int,
                               include_criteria: bool = True) -> str:
@@ -936,6 +1348,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
         course_display = await get_course_code(course_id) or course_identifier
 
         result = f"All Rubrics for Course {course_display}:\n\n"
+        shortened = False
 
         for i, rubric in enumerate(rubrics, 1):
             rubric_id = rubric.get("id", "N/A")
@@ -965,8 +1378,10 @@ def register_rubric_tools(mcp: FastMCP) -> None:
                     result += f"\n{j}. {fence_untrusted_inline(description, 'rubric criterion description')} (ID: {criterion_id}) - {points} points\n"
 
                     if long_description and long_description != description:
-                        # Truncate long descriptions to keep output manageable
+                        # A listing shortens long descriptions; the footer
+                        # names get_rubric, which shows them whole.
                         truncated_desc = truncate_text(long_description, 150)
+                        shortened = shortened or truncated_desc != long_description
                         result += f"   Description: {fence_untrusted_inline(truncated_desc, 'rubric criterion description')}\n"
 
                     if ratings:
@@ -984,6 +1399,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
                             rating_long_desc = rating.get("long_description", "")
                             if rating_long_desc and rating_long_desc != rating_description:
                                 truncated_rating_desc = truncate_text(rating_long_desc, 100)
+                                shortened = shortened or truncated_rating_desc != rating_long_desc
                                 result += f"     {fence_untrusted_inline(truncated_rating_desc, 'rubric rating description')}\n"
                     else:
                         result += "   No rating scale defined for this criterion.\n"
@@ -996,6 +1412,11 @@ def register_rubric_tools(mcp: FastMCP) -> None:
         result += "=" * 80 + "\n"
         result += f"Total Rubrics Found: {len(rubrics)}\n"
 
+        if shortened:
+            result += (
+                "\nSome long descriptions above are shortened (ending in '...'); "
+                "get_rubric with the rubric ID shows them in full.\n"
+            )
         if include_criteria:
             result += "\nNote: Use the criterion and rating IDs shown above with the grade_with_rubric tool.\n"
             result += "Example: {\"criterion_id\": {\"points\": X, \"comments\": \"...\", \"rating_id\": \"rating_id\"}}\n"
@@ -1004,7 +1425,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=False, idempotent_hint=False))
     @validate_params
     async def create_rubric_from_csv(
         course_identifier: str | int,
@@ -1124,9 +1545,7 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
         return result
 
-    # With assignment_id, this creates a rubric_association on that
-    # assignment, REPLACING any rubric already attached to it (#204).
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=False))
     @validate_params
     async def create_rubric(
         course_identifier: str | int,
@@ -1137,9 +1556,13 @@ def register_rubric_tools(mcp: FastMCP) -> None:
         reusable: bool = False,
         free_form_criterion_comments: bool = False,
     ) -> str:
-        """Create a new rubric in a course, optionally associating it with an assignment.
+        """Create a new rubric in a course, optionally attaching it to an assignment with no rubric.
 
-        Uses bracket-notation form-data encoding required by the Canvas rubric API.
+        Use update_rubric to edit an existing rubric. If the assignment already
+        has a rubric, this tool refuses creation before sending a write.
+        Never use creation or reassociation as a fallback for an edit.
+
+        Encodes indexed criteria and ratings using bracket-notation form data.
 
         The ``criteria`` parameter is a JSON string mapping arbitrary criterion keys to
         objects with the following fields:
@@ -1177,8 +1600,8 @@ def register_rubric_tools(mcp: FastMCP) -> None:
         Args:
             course_identifier: Course code or Canvas ID
             title: Rubric title
-            criteria: JSON string defining rubric criteria (see docstring above)
-            assignment_id: Optional assignment ID to immediately associate the rubric with
+            criteria: JSON string defining rubric criteria (schema and example in the tool description)
+            assignment_id: Optional numeric ID of an assignment that has no rubric
             use_for_grading: When associating with an assignment, use rubric for grade
                              calculation (default: False)
             reusable: Make rubric reusable across courses (default: False)
@@ -1191,7 +1614,11 @@ def register_rubric_tools(mcp: FastMCP) -> None:
         if contains_fence_markers(title) or contains_fence_markers(criteria):
             return FENCE_LEAK_ERROR
 
-        course_id = await get_course_id(course_identifier)
+        if assignment_id is not None:
+            assignment_id = coerce_canvas_id(assignment_id)
+            if assignment_id is None:
+                return "Error: assignment_id must be a numeric Canvas ID."
+            assignment_id = assignment_id.lstrip("0") or "0"
 
         # Validate and parse criteria JSON
         try:
@@ -1201,6 +1628,29 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
         if not parsed_criteria:
             return "Error: criteria must contain at least one criterion."
+
+        course_id = await get_course_id(course_identifier)
+        if assignment_id is not None:
+            assignment = await make_canvas_request(
+                "get", f"/courses/{course_id}/assignments/{assignment_id}"
+            )
+            if (
+                not isinstance(assignment, dict)
+                or "error" in assignment
+                or str(assignment.get("id")) != assignment_id
+            ):
+                return (
+                    "Error: Could not verify the assignment's current rubric. "
+                    "No rubric was created."
+                )
+            # Canvas emits these keys when an active association exists, even
+            # when the criteria list is empty or the rubric is only advisory.
+            if {"rubric", "rubric_settings", "use_rubric_for_grading"}.intersection(assignment):
+                return (
+                    "Error: The assignment already has rubric metadata. No rubric "
+                    "was created. Use update_rubric to edit the existing rubric "
+                    "after preview and confirmation."
+                )
 
         # Build bracket-notation form data Canvas expects
         form_data = build_rubric_create_form_data(
@@ -1242,16 +1692,209 @@ def register_rubric_tools(mcp: FastMCP) -> None:
 
         return result
 
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True))
+    @validate_params
+    async def update_rubric(
+        course_identifier: str | int,
+        rubric_id: str | int,
+        rubric_association_id: str | int,
+        title: str,
+        criteria: str,
+        free_form_criterion_comments: bool | None = None,
+        confirmation_token: str | None = None,
+    ) -> str:
+        """Edit an existing rubric's title, descriptions, or points after preview and confirmation.
+
+        Canvas updates replace the full criteria set. ``criteria`` must
+        therefore be an ID-keyed JSON object containing every current criterion
+        and rating, with each object's ``id`` repeated inside it. This tool does
+        not add or remove criteria/ratings; it edits their text and points while
+        preserving IDs used by existing assessments.
+
+        Call once without ``confirmation_token`` to receive a preview, show it
+        to the educator, and only after they approve it call again with
+        identical arguments and the token.
+        Any rubric or association drift invalidates the token.
+
+        Omit ``free_form_criterion_comments`` to preserve the rubric's current
+        setting, or pass a boolean to change it explicitly.
+
+        Args:
+            course_identifier: Course code or Canvas ID
+            rubric_id: Canvas rubric ID
+            rubric_association_id: The rubric's association ID for the course
+                or assignment, shown as "Rubric Association ID" by get_rubric
+            title: Rubric title (pass the current title to keep it)
+            criteria: JSON object keyed by existing criterion ID; each value
+                repeats its "id" and carries description, points, optional
+                long_description, and a ratings object keyed by existing rating
+                ID in the same shape. Every current criterion and rating must be
+                present
+            free_form_criterion_comments: True/False to change the setting;
+                omit to keep the current one
+            confirmation_token: Token from the preview call; omit to preview
+        """
+        if id_error := numeric_id_error(rubric_id=rubric_id):
+            return id_error
+        if contains_fence_markers(title) or contains_fence_markers(criteria):
+            return FENCE_LEAK_ERROR
+
+        course_id = await get_course_id(course_identifier)
+        rubric_id_str = str(rubric_id)
+        association_id_str = str(rubric_association_id)
+        response = await make_canvas_request(
+            "get",
+            f"/courses/{course_id}/rubrics/{rubric_id_str}",
+            params={"include[]": ["associations"]},
+        )
+        try:
+            current = _rubric_update_state(response, rubric_id_str, association_id_str)
+            parsed_criteria = validate_rubric_update_criteria(criteria, current["data"])
+        except ValueError as exc:
+            return f"Error: Cannot safely update rubric — {exc}. Nothing was updated."
+
+        # Inspect decoded and inherited text before issuing or redeeming a token.
+        decoded_records = [
+            record
+            for criterion in parsed_criteria.values()
+            for record in (criterion, *criterion["ratings"].values())
+        ]
+        if any(
+            contains_fence_markers(value)
+            for record in decoded_records
+            for value in record.values()
+            if isinstance(value, str)
+        ):
+            return FENCE_LEAK_ERROR
+
+        desired_free_form_comments = (
+            bool(current.get("free_form_criterion_comments"))
+            if free_form_criterion_comments is None
+            else free_form_criterion_comments
+        )
+
+        fingerprint = _rubric_update_fingerprint(
+            current, title, parsed_criteria, desired_free_form_comments
+        )
+        if not confirmation_token:
+            return preview_with_token(
+                _RUBRIC_UPDATE_GUARD,
+                fingerprint,
+                "update_rubric",
+                _render_rubric_update_preview(
+                    current,
+                    title,
+                    parsed_criteria,
+                    desired_free_form_comments,
+                ),
+                action="update",
+            )
+
+        confirmation_error = redeem_confirmation(
+            _RUBRIC_UPDATE_GUARD, confirmation_token, fingerprint
+        )
+        if confirmation_error:
+            return confirmation_error
+
+        form_data = build_rubric_update_form_data(
+            title,
+            parsed_criteria,
+            association_id_str,
+            desired_free_form_comments,
+        )
+        update_response = await make_canvas_request(
+            "put",
+            f"/courses/{course_id}/rubrics/{rubric_id_str}",
+            data=form_data,
+            use_form_data=True,
+        )
+        if isinstance(update_response, dict) and "error" in update_response:
+            return f"Error updating rubric: {update_response['error']}"
+        if not _update_response_has_expected_identity(
+            update_response, rubric_id_str, association_id_str
+        ):
+            returned_rubric = (
+                update_response.get("rubric", {}).get("id")
+                if isinstance(update_response, dict)
+                and isinstance(update_response.get("rubric"), dict)
+                else None
+            )
+            returned_association = (
+                update_response.get("rubric_association", {}).get("id")
+                if isinstance(update_response, dict)
+                and isinstance(update_response.get("rubric_association"), dict)
+                else None
+            )
+            return unconfirmed_write_warning(
+                "Canvas updated the requested rubric rather than creating or "
+                "returning a different copy",
+                {
+                    "Requested rubric ID": rubric_id_str,
+                    "Returned rubric ID": returned_rubric,
+                    "Requested association ID": association_id_str,
+                    "Returned association ID": returned_association,
+                },
+                "The write may already have happened. Check Canvas before "
+                "retrying; this tool will not retry automatically.",
+            )
+
+        readback_response = await make_canvas_request(
+            "get",
+            f"/courses/{course_id}/rubrics/{rubric_id_str}",
+            params={"include[]": ["associations"]},
+        )
+        try:
+            readback = _rubric_update_state(
+                readback_response, rubric_id_str, association_id_str
+            )
+        except ValueError as exc:
+            return unconfirmed_write_warning(
+                "the rubric update by reading it back",
+                {
+                    "Rubric ID": rubric_id_str,
+                    "Association ID": association_id_str,
+                    "Read-back error": str(exc),
+                },
+                "The write may already have happened. Check Canvas before "
+                "retrying; this tool will not retry automatically.",
+            )
+        if not _rubric_matches_requested_update(
+            readback, title, parsed_criteria, desired_free_form_comments
+        ):
+            return unconfirmed_write_warning(
+                "the rubric update matched the complete requested state",
+                {
+                    "Rubric ID": rubric_id_str,
+                    "Association ID": association_id_str,
+                },
+                "Canvas returned different rubric content after the write. "
+                "Check Canvas before retrying; this tool will not retry "
+                "automatically.",
+            )
+
+        course_display = await get_course_code(course_id) or course_identifier
+        return (
+            "Rubric updated and verified successfully!\n\n"
+            f"Course: {course_display}\n"
+            f"Rubric ID: {rubric_id_str}\n"
+            f"Association ID: {association_id_str}\n"
+            f"Title: {title}\n"
+            f"Criteria preserved: {len(parsed_criteria)}\n"
+        )
+
     # Replaces the assignment's existing rubric association, and overwrites
     # use_for_grading / purpose even when re-associating the same rubric (#204).
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=False))
     @validate_params
     async def associate_rubric(course_identifier: str | int,
                                              rubric_id: str | int,
                                              assignment_id: str | int,
                                              use_for_grading: bool = False,
                                              purpose: str = "grading") -> str:
-        """Associate an existing rubric with an assignment.
+        """Associate an existing rubric with an assignment, replacing any current association.
+
+        Use only when the user explicitly requests an association change.
+        Use update_rubric for edits to the currently attached rubric.
 
         Args:
             course_identifier: Course code or Canvas ID
@@ -1260,6 +1903,8 @@ def register_rubric_tools(mcp: FastMCP) -> None:
             use_for_grading: Use rubric for grade calculation (default: False)
             purpose: Association purpose: grading, bookmark (default: grading)
         """
+        if id_error := numeric_id_error(assignment_id=assignment_id):
+            return id_error
         course_id = await get_course_id(course_identifier)
         rubric_id_str = str(rubric_id)
         assignment_id_str = str(assignment_id)

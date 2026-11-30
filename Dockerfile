@@ -1,7 +1,7 @@
-# Use Python 3.12 slim image for smaller size.
+# Use Python 3.14 slim image for smaller size.
 # Pinned by digest so the build is reproducible; Dependabot's docker
 # ecosystem entry keeps the digest current.
-FROM python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
+FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
 
 # Set working directory
 WORKDIR /app
@@ -38,7 +38,6 @@ ENV MCP_SERVER_NAME="canvas-mcp" \
     ENABLE_DATA_ANONYMIZATION="true" \
     ANONYMIZATION_DEBUG="false" \
     EXECUTE_TYPESCRIPT_ENABLED="false" \
-    QUIZ_TAKING_ENABLED="false" \
     CANVAS_ROLE="student"
 
 # Switch to non-root user

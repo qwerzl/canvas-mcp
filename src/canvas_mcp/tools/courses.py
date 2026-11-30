@@ -1,6 +1,5 @@
 """Course-related MCP tools for Canvas API."""
 
-import html
 import re
 from html.parser import HTMLParser
 from typing import Any
@@ -16,10 +15,82 @@ from ..core.cache import (
 )
 from ..core.client import fetch_all_paginated_results, make_canvas_request
 from ..core.config import get_config
+from ..core.credentials import is_http_request_active
 from ..core.dates import format_date
-from ..core.untrusted_content import fence_untrusted, fence_untrusted_inline
-from ..core.validation import validate_params
+from ..core.guarded_edit import (
+    NOTHING_WRITTEN,
+    BodyGuard,
+    apply_find_replace,
+    body_readback_failure,
+    body_sha256,
+    check_body_hash,
+    check_require,
+    validate_guard,
+)
+from ..core.html import strip_html_tags
+from ..core.tool_results import FULL_CONTENT_TOOL_META
+from ..core.untrusted_content import (
+    FENCE_LEAK_ERROR,
+    contains_fence_markers,
+    fence_untrusted,
+    fence_untrusted_inline,
+)
+from ..core.validation import numeric_id_error, page_slug_error, validate_params
+from ..core.write_confirmation import (
+    ConfirmationGuard,
+    preview_with_token,
+    redeem_confirmation,
+    unconfirmed_write_warning,
+)
 from .self_identity import _own_roles
+
+# get_course_content_overview counts module items for this many modules only,
+# to bound API calls; the output states the cap whenever it applies.
+MODULE_ITEM_ANALYSIS_LIMIT = 10
+
+# Replacing a syllabus that already has content destroys the only copy Canvas
+# keeps -- syllabus_body carries no revision history, unlike a wiki page. So
+# that one case takes the same preview->token->confirm path as the delete
+# tools; writing into an empty syllabus, or appending, has nothing to lose and
+# stays a single call.
+_UPDATE_SYLLABUS_GUARD = ConfirmationGuard(
+    nothing_done="The syllabus was not changed."
+)
+
+
+def _syllabus_text(body: str) -> str:
+    """Visible text of a syllabus body, whitespace-collapsed, for comparison."""
+    return " ".join(strip_html_tags(body).split())
+
+
+def _syllabus_guard_error(
+    guard: BodyGuard,
+    syllabus_body: str | None,
+    mode: str,
+    expect_body_sha256: str | None,
+) -> str | None:
+    """Argument checks for update_syllabus's issue-419 guards, before any I/O."""
+    error = validate_guard(guard, "syllabus_body", syllabus_body)
+    if error:
+        return error
+    if guard.fragment and mode != "replace":
+        return (
+            f"❌ find/replace computes the whole new body, so mode must be "
+            f"'replace' (got '{mode}'). {NOTHING_WRITTEN}"
+        )
+    if not guard.fragment and syllabus_body is None:
+        return (
+            "❌ syllabus_body is required, or pass find and replace to edit "
+            f"one fragment. {NOTHING_WRITTEN}"
+        )
+    if expect_body_sha256 is not None and not re.fullmatch(
+        r"[0-9a-fA-F]{64}", expect_body_sha256.strip()
+    ):
+        return (
+            "❌ expect_body_sha256 must be a 64-character hex SHA-256, as printed "
+            f"by get_syllabus. {NOTHING_WRITTEN}"
+        )
+    return None
 
 
 class _MediaCollector(HTMLParser):
@@ -96,58 +167,10 @@ def format_media_inventory(media: list[dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
-def strip_html_tags(html_content: str) -> str:
-    """Convert HTML to readable plain text.
-
-    Block-level elements (headings, paragraphs, list items, table rows, ``<br>``,
-    etc.) become line breaks so adjacent blocks don't run together — e.g.
-    ``<h3>Grading</h3><p>Final exam...</p>`` yields ``Grading\nFinal exam...``
-    rather than ``GradingFinal exam...``. Inline tags become a space. HTML
-    entities are decoded and excess whitespace collapsed (intra-line runs to a
-    single space; blank-line runs to at most one).
-    """
-    if not html_content:
-        return ""
-
-    text = html_content
-
-    # Drop <script>/<style> blocks entirely so their JS/CSS contents don't
-    # leak into the plain-text output.
-    text = re.sub(r'(?is)<(script|style)\b[^>]*>.*?</\1>', '', text)
-
-    # Normalize <br> and block-level boundaries to newlines so content across
-    # tag boundaries is separated instead of concatenated.
-    text = re.sub(r'(?i)<\s*br\s*/?\s*>', '\n', text)
-    text = re.sub(
-        r'(?i)</\s*(?:p|div|h[1-6]|li|ul|ol|tr|table|thead|tbody|tfoot|'
-        r'section|article|header|footer|blockquote|pre)\s*>',
-        '\n',
-        text,
-    )
-    # Separate table cells within a row.
-    text = re.sub(r'(?i)</\s*(?:td|th)\s*>', '\t', text)
-
-    # Remove all remaining tags. Use a space so inline tags don't join words.
-    text = re.sub(r'<[^>]+>', ' ', text)
-
-    # Decode HTML entities (named, decimal, and hex) via the stdlib — covers
-    # smart quotes, dashes, accents, &nbsp;, etc. that Canvas content commonly
-    # uses, with no manual entity table to maintain.
-    text = html.unescape(text)
-
-    # Collapse intra-line whitespace but preserve line breaks. \xa0 (decoded
-    # from &nbsp;) is normalized to a regular space.
-    text = re.sub(r'[ \t\xa0]+', ' ', text)
-    text = re.sub(r' *\n *', '\n', text)
-    text = re.sub(r'\n{3,}', '\n\n', text)
-
-    return text.strip()
-
-
 def register_course_tools(mcp: FastMCP) -> None:
     """Register all course-related MCP tools."""
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def list_courses(
         include_concluded: bool = False, include_all: bool = False
@@ -195,7 +218,7 @@ def register_course_tools(mcp: FastMCP) -> None:
             course_id = str(course.get("id"))
             course_code = course.get("course_code")
 
-            if course_code and course_id:
+            if course_code and course_id and not is_http_request_active():
                 course_code_to_id_cache[course_code] = course_id
                 id_to_course_code_cache[course_id] = course_code
 
@@ -218,7 +241,7 @@ def register_course_tools(mcp: FastMCP) -> None:
 
         return "Courses:\n\n" + "\n".join(courses_info)
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def get_course_details(course_identifier: str | int) -> str:
         """Get detailed information about a specific course.
@@ -234,7 +257,7 @@ def register_course_tools(mcp: FastMCP) -> None:
             return f"Error fetching course details: {response['error']}"
 
         # Update our caches with the course data
-        if "id" in response and "course_code" in response:
+        if "id" in response and "course_code" in response and not is_http_request_active():
             course_code_to_id_cache[response["course_code"]] = str(response["id"])
             id_to_course_code_cache[str(response["id"])] = response["course_code"]
 
@@ -262,16 +285,20 @@ def register_course_tools(mcp: FastMCP) -> None:
         course_display = response.get("course_code", course_identifier)
         return f"Course Details for {course_display}:\n\n" + "\n".join(details)
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(
+        annotations=ToolAnnotations(read_only_hint=True), meta=FULL_CONTENT_TOOL_META
+    )
     @validate_params
     async def get_syllabus(course_identifier: str | int,
                            output_format: str = "text",
                            max_chars: int | None = None) -> str:
-        """Get the complete Canvas Syllabus tab content for a course, untruncated.
+        """Get the complete Canvas Syllabus tab content for a course.
 
         Unlike get_course_content_overview (which returns only a ~1000-char
         preview), this returns the full syllabus body so later sections such as
         grading policies, weighting, and final-exam details remain accessible.
+        The syllabus is complete by default; it is cut only if you pass
+        max_chars, and a cut is always marked with "[truncated at N characters]".
 
         Args:
             course_identifier: Course code or Canvas ID
@@ -315,7 +342,11 @@ def register_course_tools(mcp: FastMCP) -> None:
 
         # Section headers only help disambiguate when both formats are present.
         labeled = fmt == "both"
-        sections = [f"Syllabus for Course {course_display}:"]
+        sections = [
+            f"Syllabus for Course {course_display}:\n"
+            f"Body SHA-256 (pass as expect_body_sha256 to update_syllabus): "
+            f"{body_sha256(syllabus_body)}"
+        ]
 
         # Syllabus bodies are course-authored free text (issue 239): fence them
         # so embedded directives arrive marked as data, not instructions.
@@ -335,7 +366,7 @@ def register_course_tools(mcp: FastMCP) -> None:
 
         return "\n".join(sections)
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def get_course_content_overview(course_identifier: str | int,
                                         include_pages: bool = True,
@@ -390,6 +421,11 @@ def register_course_tools(mcp: FastMCP) -> None:
                             f"    {fence_untrusted(title, 'page title')} "
                             f"(Updated: {updated})"
                         )
+                    if len(sorted_pages) > 5:
+                        pages_summary.append(
+                            "    (5 most recent shown; list_pages lists every page and "
+                            "get_page_content reads one in full.)"
+                        )
 
                 overview_sections.append("\n".join(pages_summary))
 
@@ -405,8 +441,14 @@ def register_course_tools(mcp: FastMCP) -> None:
                 # Count module items by type across all modules
                 item_type_counts: dict[str, int] = {}
                 total_items = 0
+                modules_analyzed = 0
+                modules_failed = 0
 
-                for module in modules[:10]:  # Limit to first 10 modules to avoid too many API calls
+                # Item counts cover the first few modules only, to bound API
+                # calls. The cap is disclosed below so the totals are not read
+                # as course-wide (issue 420).
+                analyzed = modules[:MODULE_ITEM_ANALYSIS_LIMIT]
+                for module in analyzed:
                     module_id = module.get("id")
                     if module_id:
                         items = await fetch_all_paginated_results(
@@ -414,11 +456,28 @@ def register_course_tools(mcp: FastMCP) -> None:
                             {"per_page": 100}
                         )
                         if isinstance(items, list):
+                            modules_analyzed += 1
                             total_items += len(items)
                             for item in items:
                                 item_type = item.get("type", "Unknown")
                                 item_type_counts[item_type] = item_type_counts.get(item_type, 0) + 1
+                        else:
+                            modules_failed += 1
 
+                modules_summary.append(
+                    f"  Modules Analyzed for Items: {modules_analyzed} of {len(modules)}"
+                )
+                if len(modules) > len(analyzed):
+                    modules_summary.append(
+                        f"  Note: item counts cover the first {len(analyzed)} modules only; "
+                        f"{len(modules) - len(analyzed)} more modules were not analyzed. "
+                        "Use list_module_items for the rest."
+                    )
+                if modules_failed:
+                    modules_summary.append(
+                        f"  Warning: items could not be read for {modules_failed} module(s); "
+                        "they are not counted."
+                    )
                 modules_summary.append(f"  Total Items Analyzed: {total_items}")
                 if item_type_counts:
                     modules_summary.append("  Item Types:")
@@ -434,6 +493,11 @@ def register_course_tools(mcp: FastMCP) -> None:
                         # Module names are instructor-authored (issue 239).
                         modules_summary.append(
                             f"    {fence_untrusted_inline(name, 'module name')} (Status: {state})"
+                        )
+                    if len(modules) > 3:
+                        modules_summary.append(
+                            "    (First 3 shown; list_modules lists every module and "
+                            "list_module_items its contents.)"
                         )
 
                 overview_sections.append("\n".join(modules_summary))
@@ -454,8 +518,10 @@ def register_course_tools(mcp: FastMCP) -> None:
                     # Clean the HTML content
                     clean_syllabus = strip_html_tags(syllabus_body)
 
-                    # For overview, limit to first 1000 characters
-                    if len(clean_syllabus) > 1000:
+                    # An overview shows only the first 1000 characters, and
+                    # says where the rest is.
+                    cut = len(clean_syllabus) > 1000
+                    if cut:
                         clean_syllabus = clean_syllabus[:1000] + "..."
 
                     indented = "\n".join(
@@ -466,6 +532,11 @@ def register_course_tools(mcp: FastMCP) -> None:
                         # Course-authored free text (issue 239): fence it.
                         fence_untrusted(indented, "course syllabus (preview)")
                     ]
+                    if cut:
+                        syllabus_summary.append(
+                            "  (Preview of the first 1000 characters; get_syllabus "
+                            "returns the complete syllabus.)"
+                        )
 
                     overview_sections.append("\n".join(syllabus_summary))
                 else:
@@ -482,7 +553,7 @@ def register_course_tools(mcp: FastMCP) -> None:
 def register_shared_content_tools(mcp: FastMCP) -> None:
     """Register shared content tools (pages, module items) for both students and educators."""
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def list_pages(course_identifier: str | int,
                         sort: str | None = "title",
@@ -540,7 +611,9 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
         course_display = await get_course_code(course_id) or course_identifier
         return f"Pages for Course {course_display}:\n\n" + "\n".join(pages_info)
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(
+        annotations=ToolAnnotations(read_only_hint=True), meta=FULL_CONTENT_TOOL_META
+    )
     @validate_params
     async def get_page_content(course_identifier: str | int, page_url_or_id: str) -> str:
         """Get the full content body of a specific page.
@@ -554,6 +627,8 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
             course_identifier: Course code or Canvas ID
             page_url_or_id: Page URL slug or page ID
         """
+        if slug_error := page_slug_error(page_url_or_id):
+            return slug_error
         course_id = await get_course_id(course_identifier)
 
         response = await make_canvas_request("get", f"/courses/{course_id}/pages/{page_url_or_id}")
@@ -587,7 +662,7 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
             + fence_untrusted(untrusted, "page title, body, and media inventory")
         )
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def get_page_details(course_identifier: str | int, page_url_or_id: str) -> str:
         """Get a specific page's metadata plus a short text preview.
@@ -602,6 +677,8 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
             course_identifier: Course code or Canvas ID
             page_url_or_id: Page URL slug or page ID
         """
+        if slug_error := page_slug_error(page_url_or_id):
+            return slug_error
         course_id = await get_course_id(course_identifier)
 
         response = await make_canvas_request("get", f"/courses/{course_id}/pages/{page_url_or_id}")
@@ -681,7 +758,9 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
 
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(
+        annotations=ToolAnnotations(read_only_hint=True), meta=FULL_CONTENT_TOOL_META
+    )
     @validate_params
     async def get_front_page(course_identifier: str | int) -> str:
         """Get the front page content for a course.
@@ -713,7 +792,7 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
             + fence_untrusted(f"Title: {title}\n\n{body}", "front page title and body")
         )
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def list_module_items(course_identifier: str | int,
                                module_id: str | int,
@@ -725,6 +804,8 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
             module_id: The module ID
             include_content_details: Include additional content details (default: True)
         """
+        if id_error := numeric_id_error(module_id=module_id):
+            return id_error
         course_id = await get_course_id(course_identifier)
 
         params: dict[str, Any] = {"per_page": 100}
@@ -778,3 +859,324 @@ def register_shared_content_tools(mcp: FastMCP) -> None:
             result += f"Published: {'Yes' if published else 'No'}\n\n"
 
         return result
+
+
+def register_educator_course_tools(mcp: FastMCP) -> None:
+    """Register course tools that write, so need an instructor-scoped token.
+
+    Kept out of ``register_course_tools`` on purpose: that group is shared with
+    the student profile, and a student token cannot write a syllabus. Offering
+    the tool there would only produce 401s and widen the student profile's
+    write surface for no gain.
+    """
+
+    # idempotent_hint=False: a replace converges, but mode="append"/"prepend"
+    # adds the same block again on every repeat, and the hint is per-tool (a
+    # host retrying a timed-out call cannot know which mode was used).
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=False))
+    @validate_params
+    async def update_syllabus(course_identifier: str | int,
+                              syllabus_body: str | None = None,
+                              mode: str = "replace",
+                              confirmation_token: str | None = None,
+                              expect_body_sha256: str | None = None,
+                              find: str | None = None,
+                              replace: str | None = None,
+                              require: list[str] | None = None) -> str:
+        """Set the Canvas Syllabus tab content for a course.
+
+        Canvas keeps no revision history for the syllabus, so replacing a
+        syllabus that already has content is a two-step call: call without
+        confirmation_token to get a preview plus a single-use token, show the
+        preview to the educator, and only after they approve it call again with
+        the token and identical arguments. Writing into an empty syllabus, or appending/prepending,
+        destroys nothing and takes a single call.
+
+        Optional guards, independent of the confirmation token: the syllabus has
+        no updated_at, so expect_body_sha256 (shown by get_syllabus) refuses if
+        the body changed since you read it; find/replace edits one fragment of
+        the current body instead of sending syllabus_body (mode must be
+        "replace", and it still previews first); require lists strings that
+        must already be present.
+
+        Args:
+            course_identifier: Course code or Canvas ID
+            syllabus_body: HTML for the syllabus. Canvas stores this as HTML;
+                plain text is accepted but renders without formatting.
+            mode: "replace" (default) swaps the whole body, "append" adds to
+                the end of the existing body, "prepend" adds to the start.
+            confirmation_token: Token from the preview call. Only needed when
+                replacing a syllabus that already has content; a token that is
+                supplied is always checked, in every mode.
+            expect_body_sha256: SHA-256 of the syllabus body when you read it
+                (get_syllabus prints it); refuse if the body has changed
+            find: Exact HTML fragment that must occur exactly once in the current body
+            replace: Text that replaces find (may be empty to delete it)
+            require: Strings that must already be present in the current body
+        """
+        normalized_mode = (mode or "replace").lower()
+        if normalized_mode not in ("replace", "append", "prepend"):
+            return (
+                f"Error: invalid mode '{mode}'. "
+                "Use 'replace', 'append', or 'prepend'."
+            )
+
+        guard = BodyGuard(find=find, replace=replace, require=require)
+        guarded = guard.active or expect_body_sha256 is not None
+        if guarded:
+            guard_error = _syllabus_guard_error(
+                guard, syllabus_body, normalized_mode, expect_body_sha256
+            )
+            if guard_error:
+                return guard_error
+        elif syllabus_body is None:
+            return (
+                "❌ syllabus_body is required, or pass find and replace to edit "
+                f"one fragment. {NOTHING_WRITTEN}"
+            )
+
+        # Backstop for issue 239: get_syllabus fences the body it returns, so a
+        # model round-tripping that output would otherwise write our own
+        # provenance markers into the course.
+        if syllabus_body is not None and contains_fence_markers(syllabus_body):
+            return FENCE_LEAK_ERROR
+
+        if syllabus_body is not None and not syllabus_body.strip():
+            if normalized_mode == "replace":
+                return (
+                    "Error: syllabus_body is empty. To clear a syllabus "
+                    "deliberately, pass a body such as '<p></p>'."
+                )
+            return f"Error: syllabus_body is empty, so there is nothing to {normalized_mode}."
+
+        course_id = await get_course_id(course_identifier)
+
+        current = await make_canvas_request(
+            "get",
+            f"/courses/{course_id}",
+            params={"include[]": "syllabus_body"},
+        )
+        if "error" in current:
+            return f"Error fetching current syllabus: {current['error']}"
+
+        existing_body = current.get("syllabus_body") or ""
+        course_display = current.get("course_code", course_identifier)
+        has_existing = bool(existing_body.strip())
+
+        if guarded:
+            # Drift and require are checked on every call, preview and
+            # confirm alike; the token below separately binds existing_body.
+            if expect_body_sha256 is not None:
+                guard_error = check_body_hash(existing_body, expect_body_sha256, "syllabus")
+                if guard_error:
+                    return guard_error
+            guard_error = check_require(existing_body, require, "syllabus")
+            if guard_error:
+                return guard_error
+
+        if guard.fragment:
+            assert find is not None and replace is not None
+            fragment_body, guard_error = apply_find_replace(
+                existing_body, find, replace, "syllabus"
+            )
+            if guard_error or fragment_body is None:
+                return guard_error or f"❌ find/replace failed. {NOTHING_WRITTEN}"
+            if not fragment_body.strip():
+                return (
+                    "Error: the find/replace would leave the syllabus empty. To "
+                    "clear a syllabus deliberately, pass a body such as '<p></p>'."
+                )
+            new_body = fragment_body
+        elif syllabus_body is None:  # unreachable: argument checks above
+            return f"❌ syllabus_body is required. {NOTHING_WRITTEN}"
+        elif normalized_mode == "append":
+            new_body = f"{existing_body}\n{syllabus_body}" if has_existing else syllabus_body
+        elif normalized_mode == "prepend":
+            new_body = f"{syllabus_body}\n{existing_body}" if has_existing else syllabus_body
+        else:
+            new_body = syllabus_body
+
+        # Only a replace over existing content is unrecoverable, so only that
+        # path demands a token. But ANY call that bears a token is a
+        # confirmation attempt and is checked, whatever the mode: an invalid
+        # token used to be ignored on append/prepend and the write went through
+        # anyway (GHSA-hmr8 side finding).
+        if confirmation_token is not None or (normalized_mode == "replace" and has_existing):
+            # existing_body is bound too, not just the replacement: the
+            # preview shows the content about to be destroyed, and the token
+            # promises it "stops matching if the target changes in the
+            # meantime". Without it, a co-teacher editing the syllabus between
+            # preview and confirm loses work the confirmer never saw. The mode
+            # and the supplied body are bound as well, so a token previewed
+            # for one call cannot be redeemed by a different call that happens
+            # to produce the same result.
+            fingerprint_parts = [
+                "update_syllabus",
+                str(course_id),
+                normalized_mode,
+                syllabus_body if syllabus_body is not None else "",
+                existing_body,
+                new_body,
+            ]
+            if guarded:
+                # Bind the guard arguments too, so a token previewed for one
+                # guarded call cannot confirm a differently guarded one.
+                fingerprint_parts += [
+                    "guards",
+                    expect_body_sha256 or "",
+                    find if find is not None else "",
+                    replace if replace is not None else "",
+                    "\x00".join(require or []),
+                ]
+            fingerprint = _UPDATE_SYLLABUS_GUARD.fingerprint(*fingerprint_parts)
+            if confirmation_token is None:
+                # Show what will land, not just its length: the person
+                # approving has to be able to read the change (GHSA-hmr8).
+                preview = (
+                    f"Would REPLACE the entire syllabus of course {course_display}.\n"
+                    f"  Replacing {len(existing_body)} characters of existing "
+                    f"content with {len(new_body)}.\n"
+                    f"  Canvas keeps no revision history for the syllabus, so "
+                    f"the current content cannot be recovered.\n\n"
+                    f"  Current syllabus (plain text):\n"
+                    f"{fence_untrusted(strip_html_tags(existing_body), 'course syllabus')}\n\n"
+                    f"  Proposed replacement (plain text):\n"
+                    f"{fence_untrusted(strip_html_tags(new_body), 'proposed syllabus')}\n\n"
+                    f"  Exact HTML that will be written (plain text hides link "
+                    f"and embed destinations):\n"
+                    f"{fence_untrusted(new_body, 'proposed syllabus HTML')}"
+                )
+                if guarded:
+                    preview += (
+                        f"\n\n  Current body SHA-256: {body_sha256(existing_body)}"
+                    )
+                return preview_with_token(
+                    _UPDATE_SYLLABUS_GUARD,
+                    fingerprint,
+                    "update_syllabus",
+                    preview,
+                    action="replace the syllabus",
+                )
+            error = redeem_confirmation(
+                _UPDATE_SYLLABUS_GUARD, confirmation_token, fingerprint
+            )
+            if error:
+                return error
+
+        response = await make_canvas_request(
+            "put",
+            f"/courses/{course_id}",
+            data={"course": {"syllabus_body": new_body}},
+        )
+        if "error" in response:
+            return f"Error updating syllabus: {response['error']}"
+
+        # Canvas answers 200 on this PUT without echoing syllabus_body, and it
+        # drops the field entirely for a token lacking manage_course_content.
+        # Read it back rather than trusting the status code.
+        verify = await make_canvas_request(
+            "get",
+            f"/courses/{course_id}",
+            params={"include[]": "syllabus_body"},
+        )
+        saved_body = verify.get("syllabus_body") or "" if "error" not in verify else None
+
+        if saved_body is None:
+            return unconfirmed_write_warning(
+                "the syllabus update",
+                {
+                    "Course": course_display,
+                    "Mode": normalized_mode,
+                    "Canvas response": "accepted the write but the read-back failed",
+                },
+                "Open the course Syllabus tab in Canvas to check whether it saved.",
+            )
+
+        # Compare the visible text, not the markup. Canvas returns HTML it
+        # rewrote server-side: institutional themes (DesignPlus on the Canvas
+        # this was tested against) inject <link>/<script> tags into every
+        # syllabus body, and the sanitizer drops attributes such as
+        # rel="noopener". Byte equality therefore fails on writes that
+        # succeeded perfectly, which would train the reader to ignore the
+        # warning. Text containment still catches the failure that matters --
+        # a token without manage_course_content leaves the old body in place,
+        # so the text just written is absent.
+        sent_text = _syllabus_text(new_body)
+        stored_text = _syllabus_text(saved_body)
+        if sent_text and sent_text not in stored_text:
+            return unconfirmed_write_warning(
+                "the syllabus update",
+                {
+                    "Course": course_display,
+                    "Mode": normalized_mode,
+                    "Sent": f"{len(new_body)} characters",
+                    "Stored by Canvas": f"{len(saved_body)} characters",
+                },
+                "Canvas accepted the request but the syllabus does not contain "
+                "what was sent. This usually means the token lacks permission to "
+                "edit the syllabus. Check the Syllabus tab.",
+            )
+
+        if guarded and body_sha256(saved_body) == body_sha256(existing_body):
+            # The syllabus analogue of "updated_at did not advance".
+            return unconfirmed_write_warning(
+                "the syllabus update",
+                {
+                    "Course": course_display,
+                    "Mode": normalized_mode,
+                    "Reason": "the stored body is byte-identical to the body before the write",
+                    "Body SHA-256": body_sha256(saved_body),
+                },
+                "Canvas accepted the request but the syllabus did not change. "
+                "Check the Syllabus tab.",
+            )
+
+        if guarded:
+            # Every guarded mode must prove the whole stored body: full body,
+            # current+new (append), new+current (prepend), or the fetched body
+            # with one substitution. Visible-text containment (the unguarded
+            # check below) misses dropped attributes and lost content.
+            body_reason = body_readback_failure(new_body, saved_body)
+            if body_reason:
+                return unconfirmed_write_warning(
+                    "the syllabus update",
+                    {
+                        "Course": course_display,
+                        "Mode": normalized_mode,
+                        "Reason": body_reason,
+                        "Previous body SHA-256": body_sha256(existing_body),
+                        "New body SHA-256": body_sha256(saved_body),
+                    },
+                    "Canvas accepted the request but the change could not be "
+                    "confirmed. Check the Syllabus tab.",
+                )
+
+        verb = {
+            "replace": "Replaced",
+            "append": "Appended to",
+            "prepend": "Prepended to",
+        }[normalized_mode]
+        lines = [
+            f"✅ {verb} the syllabus of course {course_display}.\n",
+            f"  Mode: {normalized_mode}",
+            f"  Syllabus is now {len(saved_body)} characters",
+        ]
+        if sent_text:
+            lines.append("  Verified by reading the syllabus back from Canvas")
+        else:
+            # Markup with no visible text (an image or embed on its own) gives
+            # the containment check nothing to look for, so say that rather
+            # than claiming a verification that never ran.
+            lines.append(
+                "  ⚠️  Not verified: the body sent has no visible text to look "
+                "for in the read-back. Check the Syllabus tab."
+            )
+        if saved_body.strip() != new_body.strip():
+            lines.append(
+                "  Note: Canvas stored a rewritten copy of the HTML (institutional "
+                "theme injection or sanitizing). The text sent is present."
+            )
+        if guarded:
+            lines.append(f"  Previous body SHA-256: {body_sha256(existing_body)}")
+            lines.append(f"  New body SHA-256: {body_sha256(saved_body)}")
+        return "\n".join(lines)

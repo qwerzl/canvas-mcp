@@ -35,13 +35,14 @@ untrusted-provenance artifacts all deny.
 
 from __future__ import annotations
 
-import html
 import re
 import time
 from typing import Any, NamedTuple
 
 from .client import make_canvas_request
 from .config import get_config
+from .credentials import is_http_request_active
+from .html import unescape_html
 from .logging import log_warning
 
 _KEY_AGENT_WRITES = "agent_writes"
@@ -49,9 +50,7 @@ _KEY_ALLOW_TOOLS = "allow_tools"
 _KEY_NOTE = "note"
 
 _TAG_RE = re.compile(r"<[^>]+>")
-_HTTP_STATUS_RE = re.compile(r"^HTTP error:\s*(\d{3})\b")
 _KV_RE = re.compile(r"^\s*([a-z_]+)\s*:\s*(.*?)\s*$", re.IGNORECASE)
-
 
 
 class CoursePolicy(NamedTuple):
@@ -72,7 +71,8 @@ class CoursePolicy(NamedTuple):
     source: str
 
 
-# course_id -> (expires_at_monotonic, policy)
+# course_id -> (expires_at_monotonic, policy). Used only when no HTTP request is
+# active (stdio, one credential); HTTP callers neither read nor write it.
 _policy_cache: dict[str, tuple[float, CoursePolicy]] = {}
 
 
@@ -88,25 +88,6 @@ def _evict_expired_policies() -> None:
         _policy_cache.pop(key, None)
 
 
-def _is_not_found(error_message: str) -> bool:
-    """Distinguish "no policy artifact" from "the read failed".
-
-    ``make_canvas_request`` flattens HTTP failures into ``{"error": "HTTP error:
-    404"}``, so status is only available as text. The distinction is
-    load-bearing: a 404 means the artifact is absent and the configured default
-    posture applies, while any other failure means the policy is *unknown* and
-    must deny. Collapsing the two would let a Canvas outage grant writes
-    everywhere the default is permissive.
-
-    The status is therefore parsed from the front of the message rather than
-    searched for anywhere in it. A substring test would read
-    ``"HTTP error: 500, Details: {'message': 'upstream 404...'}"`` as an absent
-    artifact and, under a permissive default, turn a server error into a grant.
-    """
-    match = _HTTP_STATUS_RE.match(error_message.strip())
-    return match is not None and match.group(1) == "404"
-
-
 def _strip_html(body: str) -> str:
     """Reduce Canvas rich text to plain lines.
 
@@ -116,7 +97,7 @@ def _strip_html(body: str) -> str:
     text = re.sub(r"<\s*br\s*/?\s*>", "\n", body, flags=re.IGNORECASE)
     text = re.sub(r"</\s*(p|div|li|h[1-6])\s*>", "\n", text, flags=re.IGNORECASE)
     text = _TAG_RE.sub("", text)
-    return html.unescape(text)
+    return unescape_html(text)
 
 
 def parse_policy_body(body: str) -> CoursePolicy:
@@ -271,8 +252,12 @@ async def get_course_policy(course_id: str | int) -> CoursePolicy:
     """
     config = get_config()
     key = str(course_id)
+    # The verdict is read under the caller's own token. In HTTP mode each
+    # request carries a different caller's token, so a shared entry would answer
+    # one caller with another's read (#480 drew the same line for course labels).
+    shared = not is_http_request_active()
 
-    cached = _policy_cache.get(key)
+    cached = _policy_cache.get(key) if shared else None
     if cached and cached[0] > time.monotonic():
         return cached[1]
 
@@ -313,8 +298,8 @@ async def get_course_policy(course_id: str | int) -> CoursePolicy:
     # Caching it under the course id alone would let one bad caller deny writes
     # for every legitimate student in that course for a full deny TTL. So it is
     # never cached; the retry cost is small and falls only on the caller who
-    # actually hit the error.
-    if policy.source == "read_error":
+    # actually hit the error. HTTP results are request-local for the same reason.
+    if policy.source == "read_error" or not shared:
         return policy
 
     ttl = (

@@ -6,6 +6,7 @@ from fastmcp import FastMCP
 
 from ..core.cache import get_course_id
 from ..core.client import fetch_all_paginated_results, make_canvas_request
+from ..core.untrusted_content import fence_untrusted, fence_untrusted_inline
 from ..core.validation import validate_params
 
 
@@ -21,7 +22,9 @@ def register_resources_and_prompts(mcp: FastMCP) -> None:
         """Get the syllabus for a specific course."""
         course_id = await get_course_id(course_identifier)
 
-        response = await make_canvas_request("get", f"/courses/{course_id}")
+        response = await make_canvas_request(
+            "get", f"/courses/{course_id}", params={"include[]": "syllabus_body"}
+        )
 
         if "error" in response:
             return f"Error fetching syllabus: {response['error']}"
@@ -31,7 +34,7 @@ def register_resources_and_prompts(mcp: FastMCP) -> None:
         if not syllabus_body:
             return "No syllabus available for this course."
 
-        return syllabus_body
+        return fence_untrusted(syllabus_body, "course syllabus")
 
     @mcp.resource(
         name="assignment-description",
@@ -58,7 +61,7 @@ def register_resources_and_prompts(mcp: FastMCP) -> None:
         if not description:
             return "No description available for this assignment."
 
-        return description
+        return fence_untrusted(description, "assignment description")
 
     @mcp.prompt(
         name="summarize-course",
@@ -100,8 +103,8 @@ def register_resources_and_prompts(mcp: FastMCP) -> None:
             modules_info = f"{modules_count} modules"
 
         # Create prompt
-        course_name = course_response.get("name", "Unknown course")
-        course_code = course_response.get("course_code", "No code")
+        course_name = fence_untrusted_inline(course_response.get("name", "Unknown course"), "course name")
+        course_code = fence_untrusted_inline(course_response.get("course_code", "No code"), "course code")
 
         return f"""You are a helpful assistant that summarizes Canvas course information.
 

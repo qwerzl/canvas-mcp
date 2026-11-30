@@ -14,14 +14,15 @@ This module handles all three steps transparently.
 
 import base64
 import os
+import sys
 import tempfile
 
 from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from ..core.cache import get_course_code, get_course_id
+from ..core.cache import get_course_code, get_course_id, resolve_numeric_course_id
 from ..core.client import (
-    canvas_authenticated_client,
+    canvas_file_download_client,
     fetch_all_paginated_results,
     make_canvas_request,
     upload_file_to_storage,
@@ -34,14 +35,19 @@ from ..core.file_validation import (
     sanitize_filename,
     validate_file_for_upload,
 )
-from ..core.untrusted_content import fence_untrusted_inline
-from ..core.validation import validate_params
+from ..core.untrusted_content import fence_untrusted, fence_untrusted_inline
+from ..core.validation import numeric_id_error, validate_params
 
 
 def register_shared_file_tools(mcp: FastMCP) -> None:
     """Register file tools accessible to both students and educators."""
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    # Writes a new file on the server's filesystem, so it is not read-only. It
+    # opens with O_EXCL and never replaces an existing path (additive), and a
+    # repeat fails without writing (idempotent).
+    @mcp.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=True
+    ))
     @validate_params
     async def download_course_file(
         course_identifier: str | int,
@@ -53,6 +59,10 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
         Only available on a local (stdio) server. Use read_course_file to get
         file content back in the response instead.
 
+        On Windows, owner-only access is not enforced: files inherit the
+        destination folder's permissions. Use a folder with verified private
+        Windows permissions, or read_course_file to avoid saving a local copy.
+
         Use list_course_files or list_module_items to find file IDs.
 
         Args:
@@ -60,6 +70,8 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
             file_id: Canvas file ID
             save_directory: Local directory to save to (default: system temp dir, must exist)
         """
+        if id_error := numeric_id_error(file_id=file_id):
+            return id_error
         # This tool writes to the *server's* filesystem. On a local stdio server
         # that is the caller's own machine; on a shared HTTP one it is somebody
         # else's host, and the caller picks both the destination directory and
@@ -73,7 +85,9 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
                 "read_course_file instead, which returns the content in the response."
             )
 
-        course_id = await get_course_id(course_identifier)
+        course_id, course_error = await resolve_numeric_course_id(course_identifier)
+        if course_id is None:
+            return f"Error: {course_error}"
 
         # Get file metadata from Canvas API
         file_info = await make_canvas_request(
@@ -112,6 +126,10 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
         # runs and break every local download there. O_EXCL alone still refuses
         # an existing path, including a pre-planted symlink, which is the bulk
         # of the protection.
+        # The 0o600 mode is owner-only on POSIX. Windows has no permission bits:
+        # the mode only sets the read-only attribute, and access follows the ACL
+        # inherited from save_dir. Even the default temp directory's ACL may
+        # have been customized; disclose this limitation on Windows below.
         open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(save_path, open_flags, 0o600)
@@ -129,7 +147,7 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
         try:
             total_bytes = 0
             with os.fdopen(fd, 'wb') as f:
-                async with canvas_authenticated_client() as client:
+                async with canvas_file_download_client() as client:
                     async with client.stream(
                         "GET", download_url, follow_redirects=True
                     ) as response:
@@ -152,14 +170,23 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
 
         # Filename is uploader-controlled (issue 239); the on-disk path uses
         # the sanitized value, only the display is fenced.
-        result = f"Downloaded: {fence_untrusted_inline(filename, 'file name')}\n"
+        result = ""
+        if sys.platform == "win32":
+            result += (
+                "Warning: On Windows, downloaded files inherit the destination "
+                "folder's permissions; owner-only access is not enforced. "
+                "Other local users may be able to read this file. Use a folder "
+                "with verified private Windows permissions, or read_course_file "
+                "to avoid saving a local copy.\n"
+            )
+        result += f"Downloaded: {fence_untrusted_inline(filename, 'file name')}\n"
         result += f"  Path: {save_path}\n"
         result += f"  Size: {size_str}\n"
         result += f"  Type: {content_type}\n"
         result += f"  Course: {course_display}\n"
         return result
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def read_course_file(
         course_identifier: str | int,
@@ -181,6 +208,8 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
                 READ_FILE_MAX_SIZE_MB (default 100). Files larger than the effective limit are
                 rejected to avoid excessive memory usage.
         """
+        if id_error := numeric_id_error(file_id=file_id):
+            return id_error
         if max_size_mb <= 0:
             return (
                 f"Error: max_size_mb must be positive (got {max_size_mb}). "
@@ -191,7 +220,9 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
         effective_max_mb = min(float(max_size_mb), server_max_mb)
         max_size_bytes = int(effective_max_mb * 1024 * 1024)
 
-        course_id = await get_course_id(course_identifier)
+        course_id, course_error = await resolve_numeric_course_id(course_identifier)
+        if course_id is None:
+            return f"Error: {course_error}"
 
         # Get file metadata from Canvas API
         file_info = await make_canvas_request(
@@ -222,7 +253,7 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
         # Download the file content into memory
         try:
             buffer = bytearray()
-            async with canvas_authenticated_client() as client:
+            async with canvas_file_download_client() as client:
                 async with client.stream("GET", download_url, follow_redirects=True) as response:
                     response.raise_for_status()
 
@@ -244,13 +275,15 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
             result += f"  Type: {content_type}\n"
             result += f"  Course: {course_display}\n"
             result += "  Encoding: base64\n"
-            result += f"  Content:\n{base64_content}\n"
+            result += "  Content:\n" + fence_untrusted(
+                base64_content, "file content (base64)"
+            ) + "\n"
             return result
 
         except Exception as e:
             return f"Error reading file: {str(e)}"
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def list_course_files(
         course_identifier: str | int,
@@ -274,7 +307,9 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
         if order not in ("asc", "desc"):
             return f"Invalid order: '{order}'. Must be 'asc' or 'desc'."
 
-        course_id = await get_course_id(course_identifier)
+        course_id, course_error = await resolve_numeric_course_id(course_identifier)
+        if course_id is None:
+            return f"Error: {course_error}"
 
         params = {
             "per_page": 100,
@@ -315,7 +350,7 @@ def register_shared_file_tools(mcp: FastMCP) -> None:
 def register_educator_file_tools(mcp: FastMCP) -> None:
     """Register educator-only file tools (upload)."""
 
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=False))
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=False))
     @validate_params
     async def upload_course_file(
         course_identifier: str | int,

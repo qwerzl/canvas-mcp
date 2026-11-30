@@ -12,12 +12,50 @@ async def _get_tool_names(mcp: FastMCP) -> set[str]:
 
 
 STUDENT_ONLY_TOOLS = {
+    # Inbox recipient lookup is read-only and always on; its send/reply
+    # siblings are STUDENT_WRITE_TOOLS-gated (see test below).
+    "find_message_recipients",
+    # student grade insight (read-only, caller-scoped)
+    "get_my_assignment_scores",
+    "calculate_grade_scenarios",
+    # calendar and planner reads (tools/student_calendar.py)
+    "list_calendar_events",
+    "get_calendar_event",
+    "list_planner_notes",
+    # Read-only quiz awareness; registered only for the student profile.
+    "list_quizzes",
+    "get_quiz_details",
     "get_my_upcoming_assignments",
     "get_my_submission_status",
     "get_my_course_grades",
     "get_my_todo_items",
     "get_my_peer_reviews_todo",
+    # cross-course "what's new" feed (tools/student_feed.py)
+    "list_my_announcements",
+    "get_my_activity_stream",
 }
+
+# Read-only tools scoped to the caller's own groups (tools/student_groups.py).
+# Student profile only: educators already have the course-wide list_groups.
+STUDENT_GROUP_TOOLS = {
+    "list_my_groups",
+    "get_group_members",
+    "list_group_files",
+}
+
+# Calendar/planner writes: student profile only, and only when the operator
+# names them in STUDENT_WRITE_TOOLS.
+STUDENT_CALENDAR_WRITE_TOOLS = {
+    "create_planner_note",
+    "update_planner_note",
+    "delete_planner_note",
+    "mark_planner_item_complete",
+    "create_personal_calendar_event",
+    "delete_personal_calendar_event",
+}
+
+# Student write tools stay out of every default registry.
+STUDENT_MESSAGING_WRITE_TOOLS = {"send_message", "reply_to_conversation"}
 
 SHARED_TOOLS = {
     # courses
@@ -35,6 +73,7 @@ SHARED_TOOLS = {
     "get_assignment_details",
     # shared discussions
     "list_discussion_topics",
+    "list_group_discussion_topics",
     # Announcements are student-visible course content and this tool is
     # read-only, so every role gets an announcements-only listing (issue #238).
     "list_announcements",
@@ -60,15 +99,6 @@ SHARED_TOOLS = {
     # self-identity (issue #171) — caller-scoped, no roster permission needed
     "get_my_enrollments",
     "get_my_profile",
-    # Classic Quiz discovery is read-only and shared.
-    "list_quizzes",
-    "get_quiz_details",
-}
-
-QUIZ_WRITE_TOOLS = {
-    "start_quiz_attempt",
-    "answer_quiz_questions",
-    "submit_quiz_attempt",
 }
 
 # These two answer only about the authenticated caller, so unlike
@@ -80,10 +110,15 @@ EDUCATOR_ONLY_SAMPLE = {
     "create_assignment",
     "update_assignment",
     "bulk_grade_submissions",
+    "create_content_migration",
+    "get_content_migration_status",
     "create_announcement",
     "create_module",
     "upload_course_file",
     "create_page",
+    # Writing a syllabus needs an instructor-scoped token, so it must not leak
+    # into the student profile even though its read twin get_syllabus is shared.
+    "update_syllabus",
     "list_users",
     "get_student_analytics",
 }
@@ -99,6 +134,22 @@ class TestRoleFiltering:
         tools = await _get_tool_names(mcp)
         for tool in STUDENT_ONLY_TOOLS:
             assert tool in tools, f"Student role should include {tool}"
+
+    @pytest.mark.asyncio
+    async def test_student_role_includes_group_tools(self):
+        mcp = FastMCP(name="test-student")
+        register_all_tools(mcp, role="student")
+        tools = await _get_tool_names(mcp)
+        missing = STUDENT_GROUP_TOOLS - tools
+        assert not missing, f"Student role should include group tools {sorted(missing)}"
+
+    @pytest.mark.asyncio
+    async def test_educator_role_excludes_student_group_tools(self):
+        mcp = FastMCP(name="test-educator")
+        register_all_tools(mcp, role="educator")
+        tools = await _get_tool_names(mcp)
+        leaked = STUDENT_GROUP_TOOLS & tools
+        assert not leaked, f"Educator role should NOT include {sorted(leaked)}"
 
     @pytest.mark.asyncio
     async def test_student_role_includes_shared_tools(self):
@@ -145,7 +196,9 @@ class TestRoleFiltering:
         mcp = FastMCP(name="test-all")
         register_all_tools(mcp, role="all")
         tools = await _get_tool_names(mcp)
-        all_expected = STUDENT_ONLY_TOOLS | SHARED_TOOLS | EDUCATOR_ONLY_SAMPLE
+        all_expected = (
+            STUDENT_ONLY_TOOLS | STUDENT_GROUP_TOOLS | SHARED_TOOLS | EDUCATOR_ONLY_SAMPLE
+        )
         for tool in all_expected:
             assert tool in tools, f"'all' role should include {tool}"
 
@@ -178,9 +231,7 @@ class TestRoleFiltering:
 
         combined = student_tools | educator_tools
         missing = all_tools - combined
-        assert (
-            not missing
-        ), f"Tools in 'all' but missing from student+educator: {missing}"
+        assert not missing, f"Tools in 'all' but missing from student+educator: {missing}"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("role", ["student", "educator", "all"])
@@ -200,48 +251,41 @@ class TestRoleFiltering:
         assert "check_enrollment" not in await _get_tool_names(mcp)
 
     @pytest.mark.asyncio
-    async def test_quiz_taking_tools_are_absent_by_default(self, monkeypatch):
-        from canvas_mcp.core.config import reset_config
-
-        monkeypatch.delenv("QUIZ_TAKING_ENABLED", raising=False)
-        reset_config()
-        mcp = FastMCP(name="test-student")
-        register_all_tools(mcp, role="student")
-        assert not (QUIZ_WRITE_TOOLS & await _get_tool_names(mcp))
-        reset_config()
+    @pytest.mark.parametrize("role", ["student", "educator", "all"])
+    async def test_student_messaging_writes_absent_by_default(self, role, monkeypatch):
+        monkeypatch.delenv("STUDENT_WRITE_TOOLS", raising=False)
+        mcp = FastMCP(name=f"test-{role}")
+        register_all_tools(mcp, role=role)
+        tools = await _get_tool_names(mcp)
+        assert not STUDENT_MESSAGING_WRITE_TOOLS & tools
 
     @pytest.mark.asyncio
-    async def test_quiz_taking_tools_require_student_role_and_flag(self, monkeypatch):
+    async def test_student_messaging_writes_follow_student_write_tools(self, monkeypatch):
+        """Opt-in registers them for students only, never via the educator profile."""
         from canvas_mcp.core.config import reset_config
 
-        monkeypatch.setenv("QUIZ_TAKING_ENABLED", "true")
+        monkeypatch.setenv("STUDENT_WRITE_TOOLS", "send_message,reply_to_conversation")
         reset_config()
-
         student = FastMCP(name="test-student")
         register_all_tools(student, role="student")
-        assert QUIZ_WRITE_TOOLS <= await _get_tool_names(student)
+        assert STUDENT_MESSAGING_WRITE_TOOLS <= await _get_tool_names(student)
 
         educator = FastMCP(name="test-educator")
         register_all_tools(educator, role="educator")
-        assert not (QUIZ_WRITE_TOOLS & await _get_tool_names(educator))
-        reset_config()
+        assert not STUDENT_MESSAGING_WRITE_TOOLS & await _get_tool_names(educator)
 
     @pytest.mark.asyncio
     async def test_student_tool_count(self):
-        """Student role should have approximately 39 tools."""
+        """Student role should have 51 tools (no write tools enabled)."""
         mcp = FastMCP(name="test-student")
         register_all_tools(mcp, role="student")
         tools = await _get_tool_names(mcp)
-        assert (
-            25 <= len(tools) <= 40
-        ), f"Expected ~39 student tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 51, f"Expected 51 student tools, got {len(tools)}: {sorted(tools)}"
 
     @pytest.mark.asyncio
     async def test_educator_tool_count(self):
-        """Educator role should have approximately 90 tools."""
+        """Educator role should have approximately 93 tools."""
         mcp = FastMCP(name="test-educator")
         register_all_tools(mcp, role="educator")
         tools = await _get_tool_names(mcp)
-        assert (
-            75 <= len(tools) <= 95
-        ), f"Expected ~90 educator tools, got {len(tools)}: {sorted(tools)}"
+        assert 80 <= len(tools) <= 100, f"Expected ~93 educator tools, got {len(tools)}: {sorted(tools)}"

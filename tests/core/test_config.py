@@ -229,18 +229,6 @@ def test_http_credential_mode_reads_server_value(monkeypatch):
     assert config_module.get_config().mcp_http_credential_mode == "server"
 
 
-def test_quiz_taking_disabled_by_default(monkeypatch):
-    monkeypatch.delenv("QUIZ_TAKING_ENABLED", raising=False)
-    config_module.reset_config()
-    assert config_module.get_config().quiz_taking_enabled is False
-
-
-def test_quiz_taking_can_be_enabled(monkeypatch):
-    monkeypatch.setenv("QUIZ_TAKING_ENABLED", "true")
-    config_module.reset_config()
-    assert config_module.get_config().quiz_taking_enabled is True
-
-
 def test_anonymization_enabled_by_default(monkeypatch):
     """FERPA anonymization is opt-out, never opt-in."""
     monkeypatch.delenv("ENABLE_DATA_ANONYMIZATION", raising=False)

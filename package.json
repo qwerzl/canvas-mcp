@@ -5,18 +5,11 @@
   "type": "module",
   "scripts": {
     "build": "tsc",
-    "exec": "node --loader ts-node/esm"
-  },
-  "dependencies": {
-    "node-fetch": "^3.3.2"
+    "test": "node --import tsx --test tests/code_api/*.test.ts"
   },
   "devDependencies": {
-    "@types/node": "^20.10.0",
-    "ts-node": "^10.9.2",
-    "tsx": "^4.23.10",
-    "typescript": "^5.3.3"
-  },
-  "overrides": {
-    "diff": "^4.0.4"
+    "@types/node": "^26.6.6",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   }
 }

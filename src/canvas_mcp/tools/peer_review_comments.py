@@ -12,6 +12,7 @@ from mcp.types import ToolAnnotations
 
 from ..core.cache import get_course_id
 from ..core.client import make_canvas_request
+from ..core.credentials import is_http_request_active
 from ..core.csv_safety import csv_safe_cell, rows_to_csv_string
 from ..core.file_validation import sanitize_filename
 from ..core.peer_review_comments import PeerReviewCommentAnalyzer
@@ -67,7 +68,7 @@ def _peer_review_csv_row(review: dict[str, Any]) -> list[Any]:
 def register_peer_review_comment_tools(mcp: FastMCP) -> None:
     """Register all peer review comment analysis MCP tools."""
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def get_peer_review_comments(
         course_identifier: str | int,
@@ -109,7 +110,7 @@ def register_peer_review_comment_tools(mcp: FastMCP) -> None:
         except Exception as e:
             return f"Error in get_peer_review_comments: {str(e)}"
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def analyze_peer_review_quality(
         course_identifier: str | int,
@@ -153,7 +154,7 @@ def register_peer_review_comment_tools(mcp: FastMCP) -> None:
         except Exception as e:
             return f"Error in analyze_peer_review_quality: {str(e)}"
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def identify_problematic_peer_reviews(
         course_identifier: str | int,
@@ -194,7 +195,11 @@ def register_peer_review_comment_tools(mcp: FastMCP) -> None:
         except Exception as e:
             return f"Error in identify_problematic_peer_reviews: {str(e)}"
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    # idempotent_hint=True: the default filename is fixed (peer_reviews_<name>_<id>)
+    # and the write opens with mode "w", so a repeat overwrites the same file and
+    # converges. destructive_hint=True for the same reason: a caller-supplied
+    # filename overwrites whatever is there.
+    @mcp.tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True))
     @validate_params
     async def extract_peer_review_dataset(
         course_identifier: str | int,
@@ -216,6 +221,11 @@ def register_peer_review_comment_tools(mcp: FastMCP) -> None:
             save_locally: Save file locally
             filename: Custom filename
         """
+        if save_locally and is_http_request_active():
+            return (
+                "Error: Saving datasets to the server filesystem is only available "
+                "on a local (stdio) server. Set save_locally=false to return the data."
+            )
         try:
             course_id = await get_course_id(course_identifier)
             analyzer = PeerReviewCommentAnalyzer()
@@ -313,7 +323,7 @@ def register_peer_review_comment_tools(mcp: FastMCP) -> None:
         except Exception as e:
             return f"Error in extract_peer_review_dataset: {str(e)}"
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def generate_peer_review_feedback_report(
         course_identifier: str | int,

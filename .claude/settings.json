@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR:-.}/scripts/github_session_brief.py\"",
+            "timeout": 45,
+            "statusMessage": "Checking GitHub issues, PRs and discussions"
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "ask": [
+      "Bash(gh:*)",
+      "Bash(python -c:*)",
+      "mcp__canvas-api__execute_typescript",
+      "Bash(curl:*)",
+      "Bash(bash -c:*)",
+      "Bash(codex:*)",
+      "Bash(chmod:*)",
+      "Bash(git push:*)",
+      "Bash(git tag:*)",
+      "Bash(az webapp *)",
+      "Bash(npx wrangler *)",
+      "mcp__canvas__execute_typescript",
+      "mcp__canvas-mcp__execute_typescript",
+      "mcp__canvas_api__execute_typescript",
+      "Bash(git -C * push*)",
+      "Bash(wrangler *)",
+      "Bash(npx wrangler@*)"
+    ]
+  }
+}

@@ -26,7 +26,7 @@ from ..core.validation import validate_params
 def register_enrollment_tools(mcp: FastMCP) -> None:
     """Register the enrollment-check MCP tool."""
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     @validate_params
     async def check_enrollment(
         course_identifier: str | int,
@@ -52,8 +52,8 @@ def register_enrollment_tools(mcp: FastMCP) -> None:
             course_identifier: Course code, numeric ID, or SIS ID.
             net_id: The person's campus login ID — NetID, uniqname, campus ID, or
                   the full email-style Canvas login. Matched against Canvas
-                  `login_id` then `sis_user_id`; `zqian` and `zqian@umich.edu`
-                  are treated as the same identifier. NOT a display name.
+                  `login_id` then `sis_user_id`; `jdoe` and `jdoe@example.edu`
+                  are treated as the same identifier. Not a display name.
             role: Enrollment type that satisfies the check — "student" (default),
                   "teacher", "ta", "observer", "designer", or "any".
             active_only: Only count active enrollments (default True).

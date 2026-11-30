@@ -79,18 +79,28 @@ is the archetypal benign toggle. Over-flagging costs real signal: a client that
 prompts for everything trains users to click through the prompts that matter. Revisit
 if a client ever surfaces these hints differently.
 
+`mark_planner_item_complete` looks like the same toggle but is **not** covered by
+that exception, and is marked destructive. Canvas's planner-override create and
+update both call `sync_module_requirement_done`, so ticking course content also
+completes its "Mark as done" module requirement, and `complete=False` un-completes
+it and re-evaluates progression, which can re-lock later modules. That is course
+progress, not personal display state. For the same reason the tool requires
+`mark_module_item_done` to be permitted (operator ceiling and course policy) for
+course content, so a course that excludes that tool cannot have it bypassed.
+
 Idempotency is a separate axis, and it is judged on the tool's **whole effect, not
 just its primary resource**. A tool is non-idempotent if *any* supported input makes
 a repeat produce an additional external effect — the hint is per-tool, and a host
 retrying a timed-out call cannot know which arguments were used. Concretely:
 
 - `update_*`, most `delete_*` and `edit_page_content` converge on the same end state → idempotent.
-- `delete_announcements_by_criteria` is the exception among deletes: it re-queries by
-  criteria and slices `matched[:limit]`, so an identical retry deletes the **next**
-  batch, up to twice the requested limit. Its sibling `bulk_delete_announcements`
-  takes explicit ids (its `limit` is only a refusal threshold) and stays idempotent.
-  The lesson generalises: a tool that **re-derives its target set at call time** is
-  rarely idempotent, however idempotent the underlying operation looks.
+- Every `delete_*` tool is two-step since #318 (preview without a token → single-use
+  token bound to the exact target set and titles → confirm). That also made
+  `delete_announcements_by_criteria` idempotent: it used to re-query by criteria and
+  slice `matched[:limit]`, so an identical retry deleted the **next** batch. Now a retry
+  either previews (no token) or is refused (spent token). The general lesson stands: a
+  tool that **re-derives its target set at call time** is rarely idempotent unless the
+  confirmation binds that set.
 - Anything that creates a record does not — including `upload_course_file`, whose
   default `on_duplicate="rename"` writes a new file every call.
 - `bulk_grade_submissions` and `grade_with_rubric` settle on the same *score*, but
@@ -102,6 +112,26 @@ retrying a timed-out call cannot know which arguments were used. Concretely:
 
 A retry that silently duplicates feedback to every student in a course, or notifies
 a class twice, is exactly the harm this hint exists to prevent.
+
+### Write policy: which side-effect tools exist (GHSA-hmr8)
+
+`core/tool_policy.py` classifies every registered tool as `read`, `canvas_write`,
+`local_write` or `code_exec`, and `server.main()` removes every side-effect tool the
+operator has not allowed through `ALLOWED_WRITE_TOOLS` before the server starts
+serving. A removed tool is gone from the registry, so it is neither listed nor
+callable by name. Unset means read-only on both transports; `all`
+excludes code execution; unknown names stop startup. The policy runs after the
+registration gates (`CANVAS_ROLE`, `STUDENT_WRITE_TOOLS`,
+`EXECUTE_TYPESCRIPT_ENABLED`), so it can only narrow them.
+
+This is the boundary for prompt injection, not the confirmation tokens. A token
+binds a write to the exact request that was previewed; it does not prove a person
+saw the preview, because the model receives the token and can redeem it itself.
+Human authorization comes from the client's tool-approval step. The classification
+is explicit rather than read from `read_only_hint` (`download_course_file` was
+annotated read-only while writing files), and
+`tests/security/test_tool_policy.py` requires it to cover every tool, agree with
+the annotations, and fail closed for a tool it does not know.
 
 ### Parameter Validation System
 - `validate_parameter()`: Runtime type coercion supporting complex types
@@ -125,7 +155,6 @@ a class twice, is exactly the harm this hint exists to prevent.
 
 ### Messaging System
 - `send_conversation()`: Core Canvas messaging with form data support
-- `send_peer_review_reminders()`: Automated peer review reminder workflow
+- `send_peer_review_inbox_messages()`: Direct Canvas Inbox messages about incomplete peer reviews
 - `send_peer_review_followup_campaign()`: Complete analytics → messaging pipeline
-- `MessageTemplates`: Flexible template system for various communication types
 - Privacy-aware: Works with anonymization while preserving functional user IDs

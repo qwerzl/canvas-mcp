@@ -8,11 +8,30 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT) [![skills.sh](https://img.shields.io/badge/skills.sh-canvas--mcp-blue)](https://skills.sh)
 
-MCP server for Canvas LMS with **104 tools** and **8 agent skills**. Works with Claude Desktop, Cursor, Codex, Windsurf, Poke, and [40+ other agents](https://skills.sh).
+MCP server for Canvas LMS with **up to 128 tools** and **8 agent skills**. Designed for Claude Desktop, Cursor, Codex, Windsurf, and [40+ other agents](https://skills.sh); setup and capabilities vary by client.
+
+## Quick Start
+
+> [!IMPORTANT]
+> **Breaking change for local users in v1.19.0.** Builds containing PR #599 start
+> in read-only mode unless you enable specific write tools. If you use Canvas MCP
+> to edit, publish, grade, or message, see [Enable specific write tools](#enable-specific-write-tools)
+> before upgrading. The v1.18.0 Claude Desktop bundle predates the new setting.
+
+**1. Install the MCP server** (everything else, including the skills, needs it running):
+
+- **Claude Desktop:** download `canvas-mcp.mcpb` from the [latest release](https://github.com/vishalsachdev/canvas-mcp/releases/latest) and double-click it. It prompts for your Canvas URL and token; no terminal needed. [Details](#install-as-a-claude-desktop-extension-easiest).
+- **Cursor, Zed, Windsurf, Continue, Claude Code and other clients:** `pip install` into a virtualenv, add your token to `.env`, and point your client at the `canvas-mcp-server` binary. [Local Installation](#local-installation) has the per-client config blocks.
+
+**2. Verify:** `canvas-mcp-server --test` should report a successful Canvas connection. Then restart your client.
+
+**3. Optional: add the workflow skills.** These teach your agent the multi-step recipes (weekly plan, morning check, bulk grading, peer review, course QC) on top of the tools:
 
 ```bash
 npx skills add vishalsachdev/canvas-mcp
 ```
+
+See [Agent Skills](#-agent-skills) for the list. If your agent is Claude Code, the same recipes are also available as slash commands.
 
 ## For AI Agents
 
@@ -23,7 +42,7 @@ npx skills add vishalsachdev/canvas-mcp
   See CLAUDE.md "Documentation Maintenance" for full guidelines.
 -->
 
-Canvas MCP provides **104 tools** for interacting with Canvas LMS. Tools are organized by user type:
+Canvas MCP provides **up to 128 tools** for interacting with Canvas LMS; the default profile registers fewer, and optional feature-gated tools can raise the total to 128. Tools are organized by user type:
 
 <details>
 <summary><strong>Student Tools</strong> (click to expand)</summary>
@@ -35,6 +54,16 @@ Canvas MCP provides **104 tools** for interacting with Canvas LMS. Tools are org
 | `get_my_submission_status` | Submitted vs missing | "Have I submitted everything?" |
 | `get_my_course_grades` | Current grades | "What are my grades?" |
 | `get_my_peer_reviews_todo` | Pending peer reviews | "What peer reviews do I need to do?" |
+| `list_my_announcements` | Announcements across all active courses | "What did my professors announce this week?" |
+| `get_my_activity_stream` | Recent activity grouped by kind | "What's new in Canvas?" |
+| `list_my_groups` | Your groups, with course and group IDs | "Which project team am I on in BADM 350?" |
+| `get_group_members` | Members of one of your groups (no emails) | "Who is in my project group?" |
+| `list_group_files` | Files stored in one of your groups | "What files has my group uploaded?" |
+| `list_quizzes` | Classic and New Quizzes in a course, with dates and your submission state (read-only) | "What quizzes do I have in CS 161?" |
+| `get_quiz_details` | One quiz's settings plus your attempts used and remaining (read-only) | "How many attempts do I have left on Quiz 3?" |
+| `list_calendar_events` | Calendar events and due dates across courses | "What is on my calendar next week?" |
+| `get_calendar_event` | One calendar event in full | "Show me the details of that exam event" |
+| `list_planner_notes` | Your own planner notes | "What notes are on my planner this week?" |
 
 </details>
 
@@ -44,9 +73,12 @@ Canvas MCP provides **104 tools** for interacting with Canvas LMS. Tools are org
 | Tool | Purpose | Example Prompt |
 |------|---------|----------------|
 | `list_assignments` | All assignments in course | "Show assignments in BADM 350" |
+| `create_course_groups` | Preview and confirm a new group set, groups and memberships from CSV | "Create project groups from these Canvas user IDs" |
+| `resume_course_group_creation` | Preview and confirm remaining work from a prior group run; refuse membership conflicts | "Resume the group run after resolving these conflicts" |
 | `create_assignment` | Create new assignment | "Create an assignment due Jan 26 with online text submission" |
 | `update_assignment` | Update existing assignment | "Change the due date for Assignment 3 to Feb 15" |
 | `list_submissions` | Student submissions | "Who submitted Assignment 3?" |
+| `get_student_submission` | One student’s text and visible comments; requires grading permission and preserves redaction | "Read student 123’s submission for Assignment 3" |
 | `bulk_grade_submissions` | Grade multiple at once | "Grade these 10 students" |
 | `get_assignment_analytics` | Performance stats | "Show analytics for Quiz 2" |
 | `send_conversation` | Message students | "Message students who haven't submitted" |
@@ -95,7 +127,7 @@ Canvas MCP provides **104 tools** for interacting with Canvas LMS. Tools are org
 | `parse_ufixit_violations` | Extract structured violations | "Parse the UFIXIT violations" |
 | `format_accessibility_summary` | Readable violation report | "Summarize the accessibility issues" |
 
-**Skills:** `canvas-course-qc` (pre-semester audit), `canvas-accessibility-auditor` (WCAG compliance), `canvas-course-builder` (scaffold courses from specs/templates).
+**Skills:** `canvas-course-qc` (pre-semester audit), `canvas-accessibility-auditor` (WCAG-oriented review), `canvas-course-builder` (scaffold courses from specs/templates).
 
 </details>
 
@@ -104,8 +136,8 @@ Canvas MCP provides **104 tools** for interacting with Canvas LMS. Tools are org
 
 | Tool | Purpose | When to Use |
 |------|---------|-------------|
-| `search_canvas_tools` | Discover code API operations | Finding available bulk ops |
-| `execute_typescript` | Run TypeScript locally | 30+ items, custom logic, 99.7% token savings |
+| `search_canvas_tools` | Discover MCP tools and code API operations | Finding available tools and bulk ops |
+| `execute_typescript` | Run TypeScript locally | 30+ items, custom logic, local per-item processing |
 
 **Decision tree:** Simple query → MCP tools. Batch grading (10+) → `bulk_grade_submissions`. Complex bulk (30+) → `execute_typescript`.
 
@@ -123,25 +155,50 @@ Canvas MCP provides **104 tools** for interacting with Canvas LMS. Tools are org
 
 ## Overview
 
-The Canvas MCP Server bridges the gap between AI assistants and Canvas Learning Management System, providing **both students and educators** with an intelligent interface to their Canvas environment. Built on the Model Context Protocol (MCP), it enables natural language interactions with Canvas data through any MCP-compatible client.
+The Canvas MCP Server bridges the gap between AI assistants and Canvas Learning Management System, providing role-specific workflows for students, educators, learning designers, and developers. Built on the Model Context Protocol (MCP), it is designed for MCP-compatible clients; setup and supported capabilities vary by client.
 
-## Latest Release: v1.9.0
+## Latest Release: v1.19.0
 
-**Released:** August 2026 | **[Full Changelog](./CHANGELOG.md)** | **[All Releases](https://github.com/vishalsachdev/canvas-mcp/releases)**
+Local Canvas MCP servers default to read-only. To continue editing, publishing,
+grading, or messaging, [enable the specific tools you use](#enable-specific-write-tools).
 
-A prompt-injection hardening release ([#239](https://github.com/vishalsachdev/canvas-mcp/issues/239)). Canvas is a shared authoring surface — students and course authors write the pages, discussions, and messages your AI assistant reads — so Canvas-authored text now arrives explicitly marked as data, not instructions, and no injected instruction can silently trigger a mass send. One change is **breaking** — see below before upgrading.
+[Full Changelog](./CHANGELOG.md) | [All Releases](https://github.com/vishalsachdev/canvas-mcp/releases)
 
-- **Breaking: multi-recipient message sends are now two-step.** `send_bulk_messages_from_list`, `send_conversation` (with more than one recipient or an expandable `course_*`/`group_*` alias), `send_peer_review_reminders`, and `send_peer_review_followup_campaign` first return a full preview — every recipient and every rendered message — plus a single-use confirmation token, and send nothing. Sending requires calling again with the token; the token is void if anything changed in between. Single-recipient `send_conversation` with a plain numeric ID is unchanged
-- **Canvas-authored free text is provenance-fenced** across every read tool — page and syllabus content, discussions, inbox messages, assignment descriptions, roster and group names, rubric text, uploader-set filenames — wrapped in explicit `<<<UNTRUSTED CANVAS CONTENT ...>>>` markers so the model treats it as data. Content is unaltered otherwise; embedded marker lookalikes are degraded so fenced text cannot forge its own boundary
-- **Write tools refuse fence markers** in every writable field (18+ tools, grading comments and rubric text included), so fenced read output cannot be laundered back into live Canvas content or the student-visible gradebook
-- **Confirmation tokens authenticate before recording**, closing a memory-exhaustion DoS; ambiguous send failures (timeouts, 5xx) keep the token spent so a retry cannot double-send
-- **Supply chain:** the repo now [publishes an OSSF Scorecard](https://api.scorecard.dev/projects/github.com/vishalsachdev/canvas-mcp) (7.1/10); all CI actions are SHA-pinned; and starting with this release the `.mcpb` bundle ships SLSA build provenance — verify with `gh attestation verify canvas-mcp.mcpb --repo vishalsachdev/canvas-mcp`
-- The npm setup wizard is retired and the npm package deprecated ([#249](https://github.com/vishalsachdev/canvas-mcp/issues/249)) — it targeted a hosted endpoint that no longer exists. Install via the Desktop Extension or manual config per this README
+## Previous Release: v1.18.0
 
-Eleven adversarial review rounds ran against the fencing implementation before merge; a ReDoS and a token-store DoS were found and fixed along the way.
+**Released:** November 2026 | **[Full Changelog](./CHANGELOG.md)** | **[All Releases](https://github.com/vishalsachdev/canvas-mcp/releases)**
+
+A minor release with one breaking change, in the TypeScript sandbox (local and container mode).
+
+- **Breaking: the sandbox network guard fails closed** ([#582](https://github.com/vishalsachdev/canvas-mcp/pull/582)). Code run by `execute_typescript` can connect only to a host on the sandbox allowlist. A connection with no host, a local socket path or UDP is refused with `SANDBOX_NETWORK_BLOCKED`.
+- The check runs at the socket level, so `net`, `tls`, `http`, `https`, `http2` and `fetch` all go through it, and every worker thread loads the guard.
+- The guard remains a JavaScript-level control. Kernel-level egress is tracked in [#157](https://github.com/vishalsachdev/canvas-mcp/issues/157).
 
 <details>
 <summary>Previous releases</summary>
+
+**v1.17.0** — Course names resolve in one call and an unmatched course identifier is refused ([#567](https://github.com/vishalsachdev/canvas-mcp/pull/567)); `create_rubric` no longer replaces an attached rubric; a hosted server with an empty Entra allowlist needs an explicit setting ([#563](https://github.com/vishalsachdev/canvas-mcp/pull/563)).
+
+**v1.16.0** — A security release fixing three privately reported issues and the last gap in the 1.13.0 prompt-injection advisory, plus course group creation and opt-in submission text. Breaking for local code execution: the sandbox needs Node.js 22.18+.
+
+**v1.15.0** — A hardening release: HTTP callers are kept apart from each other ([#480](https://github.com/vishalsachdev/canvas-mcp/pull/480), [#491](https://github.com/vishalsachdev/canvas-mcp/pull/491)), HTML is parsed in one bounded pass ([#515](https://github.com/vishalsachdev/canvas-mcp/pull/515)), the release pipeline verifies what it publishes, and `get_student_submission` is new ([#487](https://github.com/vishalsachdev/canvas-mcp/pull/487)).
+
+**v1.14.0** — A student-tools and correctness release, most of it contributed by [@KKazuhaK](https://github.com/KKazuhaK). Read-only student tools for groups, grades and what-if scenarios, quizzes, calendar and a cross-course feed, plus Inbox messaging that is off unless the operator enables it ([#465](https://github.com/vishalsachdev/canvas-mcp/pull/465) to [#476](https://github.com/vishalsachdev/canvas-mcp/pull/476)). Guarded body edits with read-back confirmation ([#437](https://github.com/vishalsachdev/canvas-mcp/pull/437)), group and anonymous discussion reads ([#433](https://github.com/vishalsachdev/canvas-mcp/pull/433), [#439](https://github.com/vishalsachdev/canvas-mcp/pull/439); thanks [@papatistos](https://github.com/papatistos)), complete full-content reads ([#458](https://github.com/vishalsachdev/canvas-mcp/pull/458)) and shared course resolution ([#457](https://github.com/vishalsachdev/canvas-mcp/pull/457)). Behavior change: `assign_peer_review` never posts a placeholder submission ([#436](https://github.com/vishalsachdev/canvas-mcp/pull/436)). The suite runs on Windows in CI ([#456](https://github.com/vishalsachdev/canvas-mcp/pull/456)).
+
+**v1.13.0** — A security release ([GHSA-hmr8-mvr2-mvw5](https://github.com/vishalsachdev/canvas-mcp/security/advisories/GHSA-hmr8-mvr2-mvw5)): tools that change anything exist only if the operator allows them. Breaking: HTTP servers are read-only unless `ALLOWED_WRITE_TOOLS` is set, `send_conversation` always previews first, `get_conversation_details` loses `auto_mark_read`, rubric grading stops when settings cannot be verified, and local file exports refuse HTTP callers. Also new: **`update_rubric`** for guarded edits of existing rubrics ([#386](https://github.com/vishalsachdev/canvas-mcp/pull/386)) and **`update_syllabus`**, which previews before replacing existing content. Fixed: external-tool assignments such as Gradescope are no longer reported missing ([#390](https://github.com/vishalsachdev/canvas-mcp/pull/390), thanks [@EastArctica](https://github.com/EastArctica)), TypeScript pagination follows `Link` headers within a page budget ([#403](https://github.com/vishalsachdev/canvas-mcp/pull/403)), and confirmation and grading workflows were hardened ([#394](https://github.com/vishalsachdev/canvas-mcp/pull/394) to [#408](https://github.com/vishalsachdev/canvas-mcp/pull/408)). The `execute_typescript` sandbox now runs as a non-root user with a read-only root filesystem ([#317](https://github.com/vishalsachdev/canvas-mcp/pull/317), [#339](https://github.com/vishalsachdev/canvas-mcp/pull/339)). Built on FastMCP 4 and MCP SDK 2 ([#354](https://github.com/vishalsachdev/canvas-mcp/pull/354)).
+
+**v1.12.0** — A safety release: every delete tool asks first. Breaking: `delete_announcement` removed, `dry_run` removed from the announcement delete tools, `confirmation_token` required on all seven delete tools ([#318](https://github.com/vishalsachdev/canvas-mcp/issues/318)), and Python 3.10 dropped ([#315](https://github.com/vishalsachdev/canvas-mcp/issues/315)). Also new: `delete_assignment_with_confirmation`, `ACCESSIBILITY_CHECKERS` ([#325](https://github.com/vishalsachdev/canvas-mcp/issues/325)), and the content migration tools ([#309](https://github.com/vishalsachdev/canvas-mcp/issues/309)).
+
+**v1.11.0** — A protocol-correctness release. Breaking: `send_peer_review_reminders` is now `send_peer_review_inbox_messages` ([#303](https://github.com/vishalsachdev/canvas-mcp/issues/303)); tool failures set MCP `isError: true` ([#270](https://github.com/vishalsachdev/canvas-mcp/issues/270)); string-returning tools no longer duplicate their payload into `structuredContent.result` ([#271](https://github.com/vishalsachdev/canvas-mcp/issues/271)); FastMCP floor 3.4.7 ([#293](https://github.com/vishalsachdev/canvas-mcp/issues/293)). Thanks [@jonespm](https://github.com/jonespm)
+
+**v1.10.0** — A community bug-fix release driven by live reporter testing — thanks [@khagyard](https://github.com/khagyard), [@zqian](https://github.com/zqian), [@jonespm](https://github.com/jonespm), [@bruchris](https://github.com/bruchris), and [@SHIL0018](https://github.com/SHIL0018) (our second outside code contribution). Included a breaking `search_canvas_tools` response-shape change.
+
+- **Breaking: `search_canvas_tools` response shape v2** ([#281](https://github.com/vishalsachdev/canvas-mcp/issues/281)). The tool now actually searches the ~99 registered MCP tools alongside the TypeScript code-API files (it previously searched only the latter, so "peer review" found nothing despite ~10 peer-review tools existing). Responses carry `schema_version: 2` with labeled `mcp_tools` / `code_execution_api` sections; the old flat `tools` key is gone. Full-detail code-API content is now also capped at 2,000 characters ([#287](https://github.com/vishalsachdev/canvas-mcp/issues/287))
+- **Students can find their peer reviews** ([#275](https://github.com/vishalsachdev/canvas-mcp/issues/275)): `get_my_peer_reviews_todo` gained a direct per-assignment lookup and a Planner-feed discovery path — the same data source Canvas's own student UI uses — validated against a real production payload from the reporter
+- **`create_announcement` fails safely on student tokens** ([#283](https://github.com/vishalsachdev/canvas-mcp/issues/283)): Canvas silently downgrades the create to a regular discussion topic; the tool now pre-checks course permissions and refuses before creating anything, auto-deletes the unintended topic if a downgrade still slips through, and steers AI clients away from posting the content via discussion tools as a fallback
+- **Security:** stricter URL validation (code-scanning fix), Docker base bumped to `python:3.14-slim`, CI actions updated
+
+**v1.9.0** — Prompt-injection hardening ([#239](https://github.com/vishalsachdev/canvas-mcp/issues/239)): Canvas-authored text arrives provenance-fenced as data-not-instructions; multi-recipient sends became two-step preview→confirm (breaking); write tools refuse fence markers; OSSF Scorecard published, CI actions SHA-pinned, `.mcpb` ships SLSA provenance; npm wizard retired ([#249](https://github.com/vishalsachdev/canvas-mcp/issues/249)). Eleven adversarial review rounds pre-merge
 
 **v1.8.0** — Security-scan remediation: 11 of 12 findings fixed, three breaking (HTTPS-only Canvas URLs, stdio-only file transfer tools, no-overwrite downloads), a measured submissions authorization bypass closed centrally, CSV formula-injection protection, code execution fails closed, dependency floors raised (PR #251, #255)
 
@@ -167,7 +224,7 @@ Eleven adversarial review rounds ran against the fencing implementation before m
 
 **v1.0.5** — Claude Code Skills, GitHub Pages site
 
-**v1.0.4** — Code Execution API (99.7% token savings), Bulk Operations, MCP 2.14 compliance
+**v1.0.4** — Code Execution API for token-efficient bulk operations, MCP 2.14 compliance
 
 </details>
 
@@ -186,7 +243,7 @@ Enhance your teaching with:
 - Assignment and grading management
 - Student analytics and performance tracking
 - Discussion and peer review facilitation
-- **FERPA-compliant** student data handling
+- Privacy controls designed to support FERPA-conscious workflows
 - Bulk messaging and communication tools
 
 **[→ Get Started as an Educator](https://canvas-mcp.illinihunt.org/educator-guide.html)**
@@ -195,7 +252,7 @@ Enhance your teaching with:
 AI-powered course design and quality assurance:
 - **Course scaffolding** — Build entire course structures from specs, templates, or by cloning existing courses
 - **Quality audits** — Pre-semester QC checks for structure, content, publishing, and completeness
-- **Accessibility compliance** — 20-check WCAG scanner (headings, tables, scope, contrast, alt text, links, captions, DesignPLUS migration), prioritized reports, guided remediation, and verification
+- **Accessibility review** — 20-check WCAG-oriented scanner (headings, tables, scope, contrast, alt text, links, captions, DesignPLUS migration), prioritized reports, guided remediation, and verification
 - **Course structure analysis** — Full module→items tree in a single call for rapid course review
 
 3 dedicated skills (`canvas-course-qc`, `canvas-accessibility-auditor`, `canvas-course-builder`) plus the `get_course_structure` tool.
@@ -205,6 +262,8 @@ AI-powered course design and quality assurance:
 Pre-built workflow recipes that teach AI agents how to use Canvas MCP tools effectively. Available for **40+ coding agents** via [skills.sh](https://skills.sh), or as Claude Code-specific slash commands.
 
 ### Install via skills.sh (Any Agent)
+
+Skills call the MCP tools, so [install the server](#quick-start) first; a skill without the server has nothing to run.
 
 ```bash
 npx skills add vishalsachdev/canvas-mcp
@@ -247,24 +306,24 @@ Claude Code skills are located in `.claude/skills/` and can be customized for yo
 
 ## 🔒 Privacy & Data Protection
 
-### For Educators: FERPA Compliance
+### For Educators: FERPA-Conscious Data Handling
 
-Complete FERPA compliance through systematic data anonymization when working with student data:
+Canvas MCP provides optional privacy controls that can support an institution's FERPA obligations. Compliance still depends on your deployment, configuration, institutional policy, and AI provider:
 
-- **Source-level data anonymization** converts real names to consistent anonymous IDs (Student_xxxxxxxx)
-- **Automatic email masking** and PII filtering from discussion posts and submissions
-- **Local-only processing** with configurable privacy controls (`ENABLE_DATA_ANONYMIZATION=true`)
-- **FERPA-compliant analytics**: Ask "Which students need support?" without exposing real identities
+- **Response anonymization** converts supported identity fields to consistent anonymous IDs (Student_xxxxxxxx)
+- **Email masking and supported PII-pattern filtering** in discussion posts and submissions
+- **Local server deployment** with configurable privacy controls (`ENABLE_DATA_ANONYMIZATION=true`)
+- **Privacy-conscious analytics**: Ask "Which students need support?" while reducing the identity data returned to the AI client
 - **De-anonymization mapping tool** for faculty to correlate anonymous IDs with real students locally
 
-All student data is anonymized **before** it reaches AI systems. See [Educator Guide](https://canvas-mcp.illinihunt.org/educator-guide.html) for configuration details.
+When `ENABLE_DATA_ANONYMIZATION=true` is enabled, supported identity fields are anonymized before tool results reach the AI client. Review the [Educator Guide](https://canvas-mcp.illinihunt.org/educator-guide.html) and your institution's requirements before using student data.
 
-### For Students: Your Data Stays Private
+### For Students: Data Scope & Privacy
 
-- **Your data only**: Student tools access only your own Canvas data via Canvas API's "self" endpoints
-- **Explicit credential mode**: Shared HTTP deployments keep Canvas tokens request-local. A private single-user deployment may instead keep one Canvas token in its secret store and require a separate bearer access key.
-- **No tracking**: Your Canvas usage and AI interactions remain private
-- **No anonymization needed**: Since you're only accessing your own data, there are no privacy concerns
+- **Canvas-scoped access**: Student-specific tools use Canvas's "self" endpoints; shared course-content tools follow the permissions Canvas grants your account
+- **No shared-server credential storage**: Local mode reads your Canvas token from your own `.env`. In authenticated institutional HTTP deployments, each request supplies the user's Canvas token and the server does not store it.
+- **No built-in product analytics**: Canvas MCP does not add telemetry; Canvas and your AI client still apply their own logging and data policies
+- **Optional anonymization**: Student tools are scoped to your own Canvas data, but your AI client's privacy policy still applies
 
 ## Hosted Server (Retired)
 
@@ -272,64 +331,19 @@ The public hosted server (`mcp.illinihunt.org`) has been **retired**. A public M
 
 The HTTP/streamable transport itself remains fully supported for **self-hosting behind your own authentication** (`canvas-mcp-server --transport streamable-http`). Running a shared, authenticated instance for your institution? See **[deploy/azure/](deploy/azure/)** for a production-tested deployment specification (Azure App Service + Entra ID platform auth, per-user Canvas tokens) with sample workflow and config templates.
 
-### Private Remote Server for Poke
-
-Poke connects to standard remote MCP servers with an `Authorization: Bearer …`
-header. For a private, single-user Canvas MCP, store the Canvas credential on
-the server and give Poke only a separate random access key:
-
-```bash
-export MCP_HTTP_CREDENTIAL_MODE=server
-export CANVAS_API_URL=https://your-institution.instructure.com/api/v1
-export CANVAS_API_TOKEN=your_canvas_api_token
-export MCP_ACCESS_KEYS="$(openssl rand -hex 32)"
-export CANVAS_ROLE=student
-export EXECUTE_TYPESCRIPT_ENABLED=false
-export QUIZ_TAKING_ENABLED=false
-
-canvas-mcp-server --transport streamable-http --host 127.0.0.1 --port 8819
-```
-
-Keep the generated access key in a password manager or deployment secret store;
-never commit it. The MCP URL is `http://localhost:8819/mcp`. The public
-`/healthz` endpoint returns only `{"status":"ok"}`.
-
-For local development, expose that endpoint through Poke's tunnel:
-
-```bash
-npx poke@latest tunnel http://localhost:8819/mcp
-```
-
-For an always-on installation, build the existing OCI image and run it on any
-compatible container host with the same environment variables. Put `/mcp`
-behind HTTPS, keep the service private, and configure Poke with the generated
-key as its bearer API key. `X-Poke-User-Id` is accepted only as hashed audit
-metadata; it never authenticates a request. See the
-[Poke MCP documentation](https://poke.com/docs/mcp-servers) for its current
-connection UI and tunnel behavior.
-
-```bash
-docker build -t canvas-mcp .
-docker run --rm --env-file .env -p 127.0.0.1:8819:8819 canvas-mcp
-```
-
-On a persistent container host, supply the same values through its secret and
-environment settings and route HTTPS traffic to container port `8819`. Hosting
-provider selection and external deployment are intentionally outside this repo.
-
 ---
 
 ## Prerequisites (Local Installation)
 
-- **Python 3.10+** - Required for modern features and type hints
+- **Python 3.11+** - Required for modern features and type hints
 - **Canvas API Access** - API token and institution URL
-- **MCP Client** - Any MCP-compatible client (Claude Desktop, Cursor, Zed, Windsurf, Continue, etc.)
+- **MCP Client** - An MCP-compatible client (Claude Desktop, Cursor, Zed, Windsurf, Continue, etc.); setup and capabilities vary by client
 
 ### Supported MCP Clients
 
-Works with any MCP-compatible client: [Claude Desktop](https://claude.ai/download), [Cursor](https://cursor.sh), [Zed](https://zed.dev), [Windsurf](https://codeium.com/windsurf), [Continue](https://continue.dev), [Replit](https://replit.com), [Copilot Studio](https://www.microsoft.com/microsoft-copilot/microsoft-copilot-studio), and [more](https://modelcontextprotocol.io/clients).
+Canvas MCP is designed for MCP-compatible clients, including [Claude Desktop](https://claude.ai/download), [Codex](https://developers.openai.com/codex), [Cursor](https://cursor.sh), [Zed](https://zed.dev), [Windsurf](https://codeium.com/windsurf), [Continue](https://continue.dev), [Replit](https://replit.com), and [Copilot Studio](https://www.microsoft.com/microsoft-copilot/microsoft-copilot-studio). Setup details and supported capabilities vary by client.
 
-Canvas MCP is compliant with Canvas LMS API 2024-2026 requirements (User-Agent header, `per_page` pagination). Works with Canvas Cloud and self-hosted instances.
+Canvas MCP uses documented Canvas API patterns such as a User-Agent header and `per_page` pagination. It is intended for Canvas Cloud and compatible self-hosted instances.
 
 ## Install as a Claude Desktop Extension (easiest)
 
@@ -337,9 +351,41 @@ If you use **Claude Desktop**, you can install Canvas MCP with one click — no 
 
 1. Download `canvas-mcp.mcpb` from the [latest release](https://github.com/vishalsachdev/canvas-mcp/releases/latest).
 2. Double-click the file (or drag it into Claude Desktop → Settings → Extensions).
-3. When prompted, enter your **Canvas API URL** — this must include the `/api/v1` path (e.g. `https://canvas.youruniversity.edu/api/v1`) — and your **Canvas API token** (Canvas → Account → Settings → New Access Token). The token is stored in your OS keychain.
+3. When prompted, enter your **Canvas API URL** — this must include the `/api/v1` path (e.g. `https://canvas.youruniversity.edu/api/v1`) — and your **Canvas API token** (Canvas → Account → Settings → New Access Token — some institutions issue these by request form instead, see [below](#2-configure-environment)). The token is stored in your OS keychain.
 
-The extension runs the server locally and calls Canvas with **your own** token — every action runs under your own Canvas role and audit trail. Requires Python 3.10+ (the bundled runtime manages dependencies automatically). For other clients, or to run from source, use the manual setup below.
+The extension runs the server locally and calls Canvas with **your own** token, so requests use that token's Canvas permissions. Canvas and your AI client may retain their own activity records. The extension uses `uv` to select Python 3.13 and manage dependencies; `uv` downloads Python 3.13 on first launch if it is missing (internet access is required, and Python downloads must be allowed). You do not need to install Python separately or change your system's default Python. For other clients, or to run from source, use the manual setup below.
+
+**Windows troubleshooting:** `spawn uv ENOENT` means Claude Desktop cannot find `uv`. Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then fully quit and reopen Claude Desktop so it picks up the updated PATH. Older extension bundles can select Python 3.15 and fail while compiling `cffi` with a "Microsoft Visual C++ 14.0 or greater is required" error; explicitly select Python 3.13 with `uv run --python 3.13` in a manual client configuration instead of installing a compiler. See [issue #391](https://github.com/vishalsachdev/canvas-mcp/issues/391). Existing released bundles do not acquire launcher changes until you install a release containing them.
+
+## Enable specific write tools
+
+If you only look up Canvas information or draft changes for review, keep the
+read-only default. If you want to edit existing Canvas pages, enable
+`edit_page_content`. Publishing an existing page also needs
+`update_page_settings`. Adding an assignment, entering grades, and sending
+messages each require their own tool permission. See the [tool reference](tools/README.md)
+for exact names.
+
+- **Claude Desktop extension:** In a bundle containing PR #599, open the Canvas
+  MCP extension settings and enter `edit_page_content` in **Allowed write tools**.
+  The default is `none`. Use commas to separate names if you need multiple tools.
+- **Codex, Claude Code, Cursor, and other local clients:** Set
+  `ALLOWED_WRITE_TOOLS=edit_page_content` in the environment of the Canvas MCP
+  server entry or in the server's `.env`. Configure each server process that
+  needs write access. For Codex, add the following to the existing server
+  configuration, using your server entry's name.
+
+  ```toml
+  [mcp_servers.canvas-api.env]
+  ALLOWED_WRITE_TOOLS = "edit_page_content"
+  ```
+
+- **Shared HTTP or Azure:** The server operator sets the allowlist on the hosted
+  server. HTTP already defaults to read-only.
+
+Restart the server or client, then check the client's MCP tool list for the
+expected tool. An unknown name stops the server at startup. The allowlist grants
+access to whole tools, and Canvas applies the permissions of the caller's token.
 
 ## Local Installation
 
@@ -366,11 +412,32 @@ cp env.template .env
 
 Get your Canvas API token from: **Canvas → Account → Settings → New Access Token**
 
-> **Note for Students**: Some educational institutions restrict API token creation for students. If you see an error like "There is a limit to the number of access tokens you can create" or cannot find the token creation option, contact your institution's Canvas administrator or IT support department to request API access or assistance in creating a token.
+> **Some institutions gate token creation.** Where self-service is disabled, the
+> "New Access Token" button is missing or errors out, and tokens are issued through an
+> IT request form instead. Check your institution's IT knowledge base before concluding
+> that API access is unavailable to you.
+>
+> **University of Illinois Urbana-Champaign** works this way for *everyone* — students
+> and instructors alike. Request a token with the
+> [Canvas API Token Request form](https://help.uillinois.edu/TDClient/42/UIUC/Requests/TicketRequests/NewForm?ID=4AZBjiZfXWs_&RequestorType=Service)
+> (NetID login required). Once it is approved:
+>
+> 1. Go to **Canvas → Account → Settings → Approved Integrations**, find the new token,
+>    click **Activate**, and refresh the page.
+> 2. Retrieve the token value from the U of I Box link Technology Services sends you.
+>
+> As of August 2026, all new Illinois tokens carry a **30-day expiration** (an upstream
+> Instructure requirement). Expiry is not monitored or announced, and expired tokens are
+> removed without notice — request the replacement before the current one lapses.
+> Full details: [Answers KB 150325](https://answers.uillinois.edu/illinois/internal/150325).
+>
+> **Students elsewhere**: if you see "There is a limit to the number of access tokens you
+> can create" or cannot find the token creation option, contact your institution's Canvas
+> administrator or IT support department to request API access.
 
 ### 3. MCP Client Configuration
 
-Canvas MCP works with any MCP-compatible client. Below are configuration examples for popular clients:
+Canvas MCP is designed for MCP-compatible clients. Below are configuration examples for popular clients; exact setup and capabilities vary by client:
 
 <details open>
 <summary><strong>Claude Desktop</strong> (Most Popular)</summary>
@@ -391,6 +458,29 @@ Canvas MCP works with any MCP-compatible client. Below are configuration example
 ```
 
 **Note**: Use the absolute path to your virtualenv binary to avoid issues with shell-specific PATH entries (e.g., pyenv shims).
+
+</details>
+
+<details>
+<summary><strong>Codex</strong></summary>
+
+Codex can launch the server as a local stdio MCP server. Add this entry to `~/.codex/config.toml`, replacing the example paths with absolute paths on your machine:
+
+```toml
+[mcp_servers.canvas-api]
+command = "/absolute/path/to/canvas-mcp/.venv/bin/canvas-mcp-server"
+cwd = "/absolute/path/to/canvas-mcp"
+```
+
+Setting `cwd` to the repository lets the server find the `.env` file created above even when you start Codex elsewhere. Alternatively, register the command with the Codex CLI:
+
+```bash
+codex mcp add canvas-api -- /absolute/path/to/canvas-mcp/.venv/bin/canvas-mcp-server
+```
+
+The CLI command does not set a persistent working directory. After running it, add the `cwd` line to the existing `[mcp_servers.canvas-api]` table in `~/.codex/config.toml`; do not create a second table with the same name.
+
+Run `codex mcp list` to verify the registration, then restart Codex. In the Codex TUI, `/mcp` shows the active server and its tools.
 
 </details>
 
@@ -505,7 +595,7 @@ canvas-mcp-server
 
 ## Available Tools
 
-The Canvas MCP Server provides a comprehensive set of tools for interacting with the Canvas LMS API. These tools are organized into logical categories for better discoverability and maintainability.
+The Canvas MCP Server provides a set of tools for interacting with the Canvas LMS API. These tools are organized into logical categories for better discoverability and maintainability.
 
 ### Tool Categories
 
@@ -522,28 +612,28 @@ The Canvas MCP Server provides a comprehensive set of tools for interacting with
 
 **Educator Tools**
 4. **Assignment Tools** - Handle assignments, submissions, and peer reviews with analytics
-5. **Rubric Tools** - List rubrics, associate with assignments, and grade submissions (including `bulk_grade_submissions` for efficient batch grading). Note: Create/update rubrics via Canvas web UI due to API limitations.
+5. **Rubric Tools** - Create, safely update, and list rubrics; associate them with assignments; and grade submissions (including `bulk_grade_submissions` for efficient batch grading). `update_rubric` is a guarded full replacement: it preserves existing criterion/rating IDs, requires a preview and confirmation, and verifies the result. See [rubric API behavior and grading caveats](docs/rubric-api-behavior.md).
 6. **User & Enrollment Tools** - Manage enrollments, users, and groups
 7. **Analytics Tools** - View student analytics, assignment statistics, and progress tracking
 8. **Messaging Tools** - Send messages and announcements to students
 
 **Developer Tools**
-9. **Discovery Tools** - Search and explore available code execution API operations with `search_canvas_tools` and `list_code_api_modules`
-10. **Code Execution Tools** - Execute TypeScript code with `execute_typescript` for token-efficient bulk operations (99.7% token savings!)
+9. **Discovery Tools** - Search registered MCP tools and code execution API operations with `search_canvas_tools`; list code execution modules with `list_code_api_modules`
+10. **Code Execution Tools** - Execute TypeScript code with `execute_typescript` so bulk item processing can stay out of the model's context
 
-📖 [View Full Tool Documentation](tools/README.md) for detailed information about all available tools.
+📖 [View Full Tool Documentation](tools/README.md) for detailed information about the available tools.
 
 ## Code Execution API
 
-For bulk operations (30+ items), Canvas MCP supports **TypeScript code execution** with 99.7% token savings compared to traditional tool calling.
+For bulk operations (30+ items), Canvas MCP supports **TypeScript code execution**. Process bulk operations locally without loading every item into the model’s context.
 
-| Approach | Best For | Token Cost |
-|----------|----------|------------|
-| MCP tools | Simple queries, small datasets | Normal |
-| `bulk_grade_submissions` | Batch grading 10-29 items | Low |
-| `execute_typescript` | 30+ items, custom logic | **99.7% less** |
+| Approach | Best For | Context Behavior |
+|----------|----------|------------------|
+| MCP tools | Simple queries, small datasets | Returns tool results to the model |
+| `bulk_grade_submissions` | Batch grading 10-29 items | Handles a defined batch in one tool call |
+| `execute_typescript` | 30+ items, custom logic | Processes items locally and returns selected output |
 
-Use `search_canvas_tools` to discover available operations, then `execute_typescript` to run them locally. Code runs in a **secure sandbox by default** (network blocked, env filtered, resource limits). Works on macOS, Linux, and Windows.
+Use `search_canvas_tools` to discover available operations, then `execute_typescript` to run them locally. The default sandbox applies time, memory, environment, and best-effort network controls, but it is not a complete security boundary; use stronger external isolation when untrusted code or strict egress control is required (see [issue #157](https://github.com/vishalsachdev/canvas-mcp/issues/157)). Works on macOS, Linux, and Windows.
 
 <details>
 <summary>Code execution examples and security details</summary>
@@ -570,8 +660,8 @@ await bulkGrade({
 
 | Mode | Config | What It Does |
 |------|--------|-------------|
-| Local sandbox (default) | None needed | Timeout 120s, memory 512MB, network blocked, env filtered |
-| Container sandbox | `TS_SANDBOX_MODE=container` | Full filesystem isolation via Docker/Podman |
+| Local sandbox (default) | Node.js 22.18+ | Node permission model (reads only the code API; no file writes, child processes or native addons), timeout 120s, memory 512MB, filtered environment, best-effort network controls |
+| Container sandbox | `TS_SANDBOX_MODE=container` | Container filesystem isolation via Docker/Podman; egress guarantees depend on deployment configuration |
 | No sandbox | `ENABLE_TS_SANDBOX=false` | Full local access (not recommended) |
 
 See [Bulk Grading Example](examples/bulk_grading_example.md) for a detailed walkthrough.
@@ -589,16 +679,16 @@ Quick start guides: [Student](examples/student_quickstart.md) | [Educator](examp
 
 ## Documentation
 
-- **[Tool Documentation](tools/README.md)** — Complete reference for all 104 tools
+- **[Tool Documentation](tools/README.md)** — Reference for the available tools, including optional feature-gated tools
 - **[Student Guide](https://canvas-mcp.illinihunt.org/student-guide.html)** — Getting started as a student
-- **[Educator Guide](https://canvas-mcp.illinihunt.org/educator-guide.html)** — FERPA compliance and educator workflows
-- **[Bulk Grading Example](examples/bulk_grading_example.md)** — Token-efficient batch grading walkthrough
+- **[Educator Guide](https://canvas-mcp.illinihunt.org/educator-guide.html)** — FERPA considerations and educator workflows
+- **[Bulk Grading Example](examples/bulk_grading_example.md)** — Batch grading walkthrough
 - **[Development Guide](CLAUDE.md)** — Architecture and contributing
 
 <details>
 <summary>Technical details</summary>
 
-Built on **FastMCP** with async `httpx`, `pydantic` validation, and `python-dotenv` configuration. Modern `src/` layout with `pyproject.toml`. Full type hints, connection pooling, smart pagination, and rate limiting. 900+ tests. `ruff` + `black` for code quality.
+Built on **FastMCP** with async `httpx`, `pydantic` validation, and `python-dotenv` configuration. Modern `src/` layout with `pyproject.toml`, type hints across core paths, connection pooling, pagination, and rate limiting. An automated test suite and `ruff` + `black` support code quality.
 
 </details>
 
@@ -613,20 +703,26 @@ If you encounter issues:
 
 ## Security
 
-Four layers of runtime security, all enabled by default:
+Runtime security and privacy controls:
 
 | Layer | Default |
 |-------|---------|
 | PII sanitization in logs | `LOG_REDACT_PII=true` |
 | Token validation on startup | Always on |
 | Structured audit logging | Opt-in: `LOG_ACCESS_EVENTS=true` |
-| Sandboxed code execution | `ENABLE_TS_SANDBOX=true` |
+| Code execution guardrails | `ENABLE_TS_SANDBOX=true` (best-effort in local mode) |
 
-FERPA-compliant anonymization for educators: `ENABLE_DATA_ANONYMIZATION=true`. See [Educator Guide](https://canvas-mcp.illinihunt.org/educator-guide.html) for details.
+Optional anonymization for FERPA-conscious educator workflows: `ENABLE_DATA_ANONYMIZATION=true`. See [Educator Guide](https://canvas-mcp.illinihunt.org/educator-guide.html) for scope and configuration details.
 
 ## Publishing
 
 Published to [PyPI](https://pypi.org/project/canvas-mcp/), [MCP Registry](https://registry.modelcontextprotocol.io/), and [skills.sh](https://skills.sh) (agent skills). Releases are automated via GitHub Actions — tag a version (`git tag vX.Y.Z && git push origin vX.Y.Z`) and CI handles the rest.
+
+## Related project: UIUC Course MCP
+
+From Canvas MCP creator [Vishal Sachdev](https://github.com/vishalsachdev), [UIUC Course MCP](https://vishalsachdev.github.io/uiuc-course-mcp/) brings public Illinois course search, descriptions and section schedules into your local AI assistant. It is read-only and requires no account or API key. Use it for course discovery, and Canvas MCP for supported workflows inside your Canvas courses. The servers have separate setups; no automatic account linking is built in.
+
+[Get started](https://vishalsachdev.github.io/uiuc-course-mcp/#setup) · [Source and feature requests](https://github.com/vishalsachdev/uiuc-course-mcp)
 
 ## Contributing
 
@@ -639,6 +735,11 @@ Contributions are welcome! Feel free to:
 
 Thanks to everyone who has contributed to Canvas MCP:
 
+- **[@KKazuhaK](https://github.com/KKazuhaK)** — Student group, grade, quiz, calendar, feed and Inbox tools; Windows CI; course identifier resolver; complete full-content reads (#456 to #470)
+- **[@bruchris](https://github.com/bruchris)** — UTF-8 on every text read and write in the test suite (#445)
+- **[@papatistos](https://github.com/papatistos)** — Group-space discussions and anonymous discussion reads via GraphQL (#433, #439)
+- **[@lindsay-cheng](https://github.com/lindsay-cheng)** — Canvas `missing` flag for overdue submissions (#423)
+- **[@EastArctica](https://github.com/EastArctica)** — External-tool assignments no longer reported missing (#390)
 - **[@DomBarker99](https://github.com/DomBarker99)** — `read_course_file` tool for remote MCP deployments (#90)
 - **[@Promithius-DR](https://github.com/Promithius-DR)** — Role-based tool filtering and tool annotations (#84)
 - **[@Metzpapa](https://github.com/Metzpapa)** — File download and listing tools (#75)
@@ -651,3 +752,9 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ---
 
 Created by [Vishal Sachdev](https://github.com/vishalsachdev)
+
+## Private server with Kanidm OAuth
+
+For a single-account remote deployment with ChatGPT OAuth discovery, see
+[the Kanidm deployment guide](deploy/kanidm/README.md). The existing bearer-key
+mode remains available with `MCP_HTTP_CREDENTIAL_MODE=server` and `MCP_ACCESS_KEYS`.

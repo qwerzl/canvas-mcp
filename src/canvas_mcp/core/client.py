@@ -5,6 +5,7 @@ import re
 import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from typing import Any, Final, Literal, cast
 from urllib.parse import urlencode
 
@@ -13,6 +14,7 @@ import httpx
 from .anonymization import anonymize_response_data, scrub_identity
 from .credentials import get_request_credentials, is_http_request_active
 from .logging import log_debug, log_error, log_warning, sanitize_url
+from .write_outcome import NO_WRITE_STATUSES, RequestFailure, WriteOutcome
 
 # Rate limit retry configuration
 MAX_RETRIES = 3
@@ -20,8 +22,11 @@ INITIAL_BACKOFF_SECONDS = 2
 
 # Default number of results per page for paginated requests
 DEFAULT_PAGE_SIZE = 100
+# Fail explicitly rather than looping forever on a broken pagination chain.
+MAX_PAGINATION_PAGES = 10000
 API_ROOT_REST: Final = "rest"
 API_ROOT_QUIZ: Final = "quiz"
+API_ROOT_GRAPHQL: Final = "graphql"
 
 
 def _canvas_auth_headers(api_token: str) -> dict[str, str]:
@@ -33,12 +38,13 @@ def _canvas_auth_headers(api_token: str) -> dict[str, str]:
         "User-Agent": f"canvas-mcp/{__version__} (https://github.com/vishalsachdev/canvas-mcp)",
     }
 
-def _resolve_canvas_api_root(base_api_url: str, api_root: Literal["rest", "quiz"]) -> str:
+def _resolve_canvas_api_root(base_api_url: str, api_root: Literal["rest", "quiz", "graphql"]) -> str:
     """Resolve a configured ``…/api/v<N>`` base URL to a selected Canvas API root.
 
     ``rest`` keeps the configured URL unchanged. ``quiz`` rewrites only the
     trailing API version segment to ``/api/quiz/v1`` while preserving any
-    institution prefix (e.g. ``/lms``). This is an explicit call-site opt-in;
+    institution prefix (e.g. ``/lms``). ``graphql`` rewrites it to ``/api``, so
+    the endpoint ``/graphql`` reaches Canvas's GraphQL API at ``/api/graphql``. This is an explicit call-site opt-in;
     endpoint strings never select a base path implicitly.
     """
     if api_root == API_ROOT_REST:
@@ -47,9 +53,11 @@ def _resolve_canvas_api_root(base_api_url: str, api_root: Literal["rest", "quiz"
     match = re.search(r"/api/v\d+$", base_api_url)
     if not match:
         raise ValueError(
-            "Invalid Canvas API base URL for quiz root resolution: expected trailing /api/v<N>"
+            f"Invalid Canvas API base URL for {api_root} root resolution: expected trailing /api/v<N>"
         )
 
+    if api_root == API_ROOT_GRAPHQL:
+        return f"{base_api_url[:match.start()]}/api"
     return f"{base_api_url[:match.start()]}/api/quiz/v1"
 
 
@@ -229,6 +237,17 @@ def _endpoint_anonymization_mode(endpoint: str) -> str:
       the participants are their own correspondents, not third parties whose
       records they are browsing — pseudonymising `participants[].name` would
       make "who emailed me?" unanswerable while protecting nobody.
+    - /search/recipients -> ANONYMIZE_FREE_TEXT: the caller's Inbox address
+      book, used to find who to message, so names must survive for staff.
+      Unlike the inbox it lists everyone in a course, so the one tool that
+      reads it (tools/student_messaging.py) pseudonymises every non-staff
+      entry itself while anonymization is on, and drops them from a name
+      search (Canvas matches ``search`` against real names; the search only
+      asks the course's staff sub-contexts); otherwise it would map the user
+      IDs the FULL tier keeps back to real names. Staff names it does show sit
+      next to user IDs, and pseudonyms depend only on the user ID, so staff
+      in one course are not anonymous where they are students (documented
+      limitation, see core/anonymization.py).
     - /pages, /courses/{id}/pages/{slug}, /courses/{id}/front_page ->
       ANONYMIZE_IDENTITY. Previously ungated: `last_edited_by` leaked a display
       name and avatar URL. front_page returns the same block but carries no
@@ -241,10 +260,13 @@ def _endpoint_anonymization_mode(endpoint: str) -> str:
     Intentionally NOT matched at all:
     - /groups listings — carry group names, not student names; generic
       anonymization would mangle them. Membership goes via /groups/{id}/users,
-      which the '/users' rule covers.
-    - /discussion_topics listings (incl. announcements) — typically
-      instructor-authored; student content lives under the content endpoints
-      matched below.
+      which the '/users' rule covers. (/users/self/groups IS matched, by its
+      'users' segment; group records survive the full tier because
+      'group_category_id' is a non-person marker in core/anonymization.py.)
+    - COURSE /discussion_topics listings and records (incl. announcements) —
+      typically instructor-authored; student content lives under the content
+      endpoints matched below. GROUP topics (/groups/{id}/discussion_topics...)
+      ARE matched (full tier): group members author them.
     - /submissions/self — the caller's OWN submission. Anonymizing it redacts
       body/url/attachments, so a student cannot read back what they submitted
       (issue #166). Only the literal 'self' sub-route is excluded; any other
@@ -265,17 +287,36 @@ def _endpoint_anonymization_mode(endpoint: str) -> str:
     if self_indices:
         segments = [seg for i, seg in enumerate(segments) if i not in self_indices]
 
+    # GraphQL has a single endpoint, so its path says nothing about what the
+    # query returns. Treat every response as sensitive (fail closed).
+    if segments == ['graphql']:
+        return ANONYMIZE_FULL
+
     # Discussion content endpoints carry student posts and names
     if 'discussion_topics' in segments and _has_route_segment(
         segments, {'entries', 'view', 'entry_list', 'replies'}
     ):
         return ANONYMIZE_FULL
 
-    # Endpoints whose responses contain student records
-    if _has_route_segment(segments, {'users', 'submissions', 'enrollments', 'analytics'}):
+    # Group discussion topics (and group announcements, which are topics) are
+    # written by group members: any student in the group can start one, so the
+    # topic record's message, user_name and author block are student data. This
+    # is the rule that protects the discussion tools' group_id path.
+    if 'discussion_topics' in segments and _has_route_segment(segments, {'groups'}):
         return ANONYMIZE_FULL
 
-    if _has_route_segment(segments, {'conversations'}):
+    # Endpoints whose responses contain student records
+    if _has_route_segment(segments, {'users', 'submissions', 'enrollments', 'analytics', 'memberships'}):
+        return ANONYMIZE_FULL
+
+    # /search/recipients is the Inbox address book: the people the caller may
+    # message, with their names and shared courses. Pseudonymising every name
+    # here would make "what is my instructor's user ID?" unanswerable, so the
+    # tier keeps names and nulls avatars and direct identifiers; the caller
+    # (student_messaging._display_name) pseudonymises non-staff entries, per
+    # course, because the address book is a full roster. Exact path, not a
+    # 'search' prefix.
+    if _has_route_segment(segments, {'conversations'}) or segments == ['search', 'recipients']:
         return ANONYMIZE_FREE_TEXT
 
     # 'front_page' is a page too and returns the same last_edited_by block, but
@@ -359,10 +400,12 @@ def _get_http_client() -> httpx.AsyncClient:
 
 async def cleanup_http_client() -> None:
     """Close the HTTP client and release resources."""
-    global http_client
-    if http_client is not None:
-        await http_client.aclose()
-        http_client = None
+    global http_client, _http_client_loop_ref
+    client = http_client
+    http_client = None
+    _http_client_loop_ref = None
+    if client is not None:
+        await client.aclose()
 
 
 @asynccontextmanager
@@ -394,6 +437,57 @@ async def canvas_authenticated_client() -> AsyncIterator[httpx.AsyncClient]:
     yield _get_http_client()
 
 
+def is_canvas_origin(url: str | httpx.URL) -> bool:
+    """Whether a file URL shares the caller's Canvas scheme, host and port."""
+    from .config import get_config
+
+    credentials = get_request_credentials()
+    base_url = credentials.api_url if credentials else get_config().canvas_api_url
+    try:
+        target = httpx.URL(url)
+        base = httpx.URL(base_url)
+    except (httpx.InvalidURL, TypeError):
+        return False
+    return (
+        target.scheme in ("http", "https")
+        and bool(target.host)
+        and (target.scheme, target.host, target.port)
+        == (base.scheme, base.host, base.port)
+    )
+
+
+@asynccontextmanager
+async def canvas_file_download_client() -> AsyncIterator[httpx.AsyncClient]:
+    """Scope download credentials before every request, including redirects.
+
+    Storage URLs use their own signed parameters. Once a chain leaves Canvas,
+    never reattach the token, even if storage redirects back to Canvas.
+    """
+    from .config import get_config
+
+    left_canvas = False
+
+    async def scope_credentials(request: httpx.Request) -> None:
+        nonlocal left_canvas
+        if not is_canvas_origin(request.url):
+            left_canvas = True
+        if left_canvas:
+            request.headers.pop("Authorization", None)
+
+    # Preserve the shared resolver's hosted missing-token refusal and caller
+    # isolation, but give each download its own headers, hooks and cookie jar.
+    async with canvas_authenticated_client() as authenticated:
+        async with httpx.AsyncClient(
+            headers={
+                name: authenticated.headers[name]
+                for name in ("Authorization", "User-Agent")
+            },
+            timeout=get_config().api_timeout,
+            event_hooks={"request": [scope_credentials]},
+        ) as client:
+            yield client
+
+
 async def make_canvas_request(
     method: str,
     endpoint: str,
@@ -402,7 +496,8 @@ async def make_canvas_request(
     use_form_data: bool = False,
     skip_anonymization: bool = False,
     files: dict[str, tuple[str, bytes, str]] | None = None,
-    api_root: Literal["rest", "quiz"] = API_ROOT_REST,
+    api_root: Literal["rest", "quiz", "graphql"] = API_ROOT_REST,
+    _pagination: dict[str, str | None] | None = None,
 ) -> Any:
     """Make a request to the Canvas API with proper error handling.
 
@@ -416,7 +511,7 @@ async def make_canvas_request(
         use_form_data: Use form data instead of JSON
         skip_anonymization: Skip anonymization (used by paginated fetchers)
         files: Dictionary of file objects for multipart form uploads
-        api_root: Which Canvas API root to call ("rest" => /api/v<N>, "quiz" => /api/quiz/v1)
+        api_root: Which Canvas API root to call ("rest" => /api/v<N>, "quiz" => /api/quiz/v1, "graphql" => /api)
     """
 
     from .audit import log_data_access
@@ -444,15 +539,15 @@ async def make_canvas_request(
             "Blocked Canvas API request with a delimiter in the endpoint path",
             endpoint=sanitize_url(endpoint),
         )
-        return {"error": f"Invalid endpoint: '{bad_delimiter}' is not allowed in a request path"}
+        return RequestFailure(f"Invalid endpoint: '{bad_delimiter}' is not allowed in a request path", WriteOutcome.NOT_DISPATCHED)
     if any(seg == ".." for seg in endpoint.split("/")):
         log_warning(
             "Blocked Canvas API request with a traversal segment in the endpoint path",
             endpoint=sanitize_url(endpoint),
         )
-        return {"error": "Invalid endpoint: '..' is not allowed in a request path"}
+        return RequestFailure("Invalid endpoint: '..' is not allowed in a request path", WriteOutcome.NOT_DISPATCHED)
 
-    if api_root not in (API_ROOT_REST, API_ROOT_QUIZ):
+    if api_root not in (API_ROOT_REST, API_ROOT_QUIZ, API_ROOT_GRAPHQL):
         return {"error": f"Unsupported api_root: {api_root}"}
 
     if req_creds:
@@ -477,8 +572,7 @@ async def make_canvas_request(
         )
         return {"error": "Canvas token required for HTTP request"}
     else:
-        # Global client (stdio mode)
-        client = _get_http_client()
+        # Shared client is selected immediately before dispatch (stdio mode).
         try:
             base_url = _resolve_canvas_api_root(config.canvas_api_url.rstrip('/'), api_root)
         except ValueError as exc:
@@ -486,13 +580,29 @@ async def make_canvas_request(
         url = f"{base_url}{endpoint}"
         _close_client = False
 
-    # Gate outbound calls with concurrency semaphore (uses MAX_CONCURRENT_REQUESTS)
-    semaphore = _get_request_semaphore()
-    async with semaphore:
-        # Retry loop for rate limiting
-        try:
+    # Own the client before awaiting the semaphore: cancellation while queued
+    # must close request-local clients too.
+    try:
+        if _pagination is not None and _pagination.get("url"):
+            # Canvas next links are opaque. Preserve their exact query while
+            # refusing to forward credentials to another origin or endpoint.
+            try:
+                target = httpx.URL(cast(str, _pagination["url"]))
+            except httpx.InvalidURL:
+                return {"error": "Invalid pagination link"}
+            expected = httpx.URL(url)
+            if target.copy_with(query=None) != expected.copy_with(query=None):
+                return {"error": "Invalid pagination link: origin or endpoint changed"}
+            url = str(target)
+            params = None
+        semaphore = _get_request_semaphore()
+        async with semaphore:
             for attempt in range(MAX_RETRIES + 1):
                 try:
+                    # A semaphore wait or 429 backoff may span a cleanup.
+                    # Select the shared client at dispatch, not before waiting.
+                    if not _close_client:
+                        client = _get_http_client()
                     # Log the request for debugging (if enabled)
                     if config.log_api_requests:
                         retry_info = f" (retry {attempt}/{MAX_RETRIES})" if attempt > 0 else ""
@@ -544,6 +654,9 @@ async def make_canvas_request(
 
                     response.raise_for_status()
                     result = response.json()
+                    if _pagination is not None:
+                        _pagination["current"] = str(response.request.url)
+                        _pagination["next"] = response.links.get("next", {}).get("url")
 
                     # Apply anonymization if enabled and this endpoint contains student data
                     # Skip if explicitly requested (e.g., from paginated fetcher that will anonymize the full result)
@@ -590,7 +703,9 @@ async def make_canvas_request(
                     # Audit: log HTTP error (status code only — response body may contain PII)
                     log_data_access(method, endpoint, "error", f"HTTP {e.response.status_code}")
 
-                    return {"error": error_message}
+                    outcome = (WriteOutcome.REJECTED if e.response.status_code in NO_WRITE_STATUSES
+                               else WriteOutcome.MAY_HAVE_WRITTEN)
+                    return RequestFailure(error_message, outcome)
 
                 except Exception as e:
                     log_error(f"Request failed for {sanitize_url(endpoint)}", error_type=type(e).__name__)
@@ -598,13 +713,13 @@ async def make_canvas_request(
                     # Audit: log request exception (type only — message may contain PII)
                     log_data_access(method, endpoint, "error", type(e).__name__)
 
-                    return {"error": f"Request failed: {str(e)}"}
+                    return RequestFailure(f"Request failed: {str(e)}", WriteOutcome.MAY_HAVE_WRITTEN)
 
             # Should never reach here, but just in case
             return {"error": "Max retries exceeded"}
-        finally:
-            if _close_client:
-                await client.aclose()
+    finally:
+        if _close_client:
+            await client.aclose()
 
 
 async def upload_file_to_storage(
@@ -653,7 +768,7 @@ async def upload_file_to_storage(
 
             # Log for debugging
             if config.log_api_requests:
-                log_debug(f"Uploading file to storage: {upload_url}", filename=filename, content_type=content_type, size=len(file_content))
+                log_debug(f"Uploading file to storage: {sanitize_url(upload_url)}", filename=filename, content_type=content_type, size=len(file_content))
 
             # Make the upload request
             # Note: follow_redirects=False because Canvas may return a 3xx with file info
@@ -680,13 +795,18 @@ async def upload_file_to_storage(
                 # Redirect - follow it to get file info from Canvas
                 redirect_url = response.headers.get('Location')
                 if redirect_url:
-                    # Follow the redirect to get file info. This goes back to the
-                    # Canvas API and needs auth; route through the shared
-                    # fail-closed resolver so HTTP mode never uses the server's
-                    # own token.
+                    # Storage chooses Location; only Canvas may get the token.
+                    confirm_url = response.url.join(redirect_url)
+                    if not is_canvas_origin(confirm_url):
+                        return {"error": (
+                            "Upload confirmation redirected outside Canvas and was not followed. "
+                            "The file may have reached storage without being confirmed."
+                        )}
                     try:
                         async with canvas_authenticated_client() as canvas_client:
-                            confirm_response = await canvas_client.get(redirect_url)
+                            confirm_response = await canvas_client.get(
+                                confirm_url, follow_redirects=False
+                            )
                             confirm_response.raise_for_status()
                             confirmed: dict[str, Any] = confirm_response.json()
                             return confirmed
@@ -717,7 +837,7 @@ async def fetch_all_paginated_results(
     endpoint: str,
     params: dict[str, Any] | None = None,
     skip_anonymization: bool = False,
-    api_root: Literal["rest", "quiz"] = API_ROOT_REST,
+    api_root: Literal["rest", "quiz", "graphql"] = API_ROOT_REST,
 ) -> Any:
     """Fetch all results from a paginated Canvas API endpoint.
 
@@ -739,37 +859,40 @@ async def fetch_all_paginated_results(
             lose the single-anonymization-pass-over-the-complete-dataset
             property this function exists to provide.
     """
-    if params is None:
-        params = {}
-
-    # Ensure we get a reasonable number per page
-    if "per_page" not in params:
-        params["per_page"] = 100
-
+    # Each caller owns its query and cursor, even if callers share input params.
+    current_params = deepcopy(params) if params is not None else {}
+    current_params.setdefault("per_page", DEFAULT_PAGE_SIZE)
+    current_params["page"] = 1
+    pagination: dict[str, str | None] = {}
+    seen: set[str] = set()
     all_results: list[Any] = []
-    page = 1
 
-    while True:
-        current_params = {**params, "page": page}
-        # Skip anonymization on individual pages - we'll anonymize the complete dataset
+    for _ in range(MAX_PAGINATION_PAGES):
         response = await make_canvas_request(
-            "get", endpoint, params=current_params, skip_anonymization=True, api_root=api_root
+            "get", endpoint, params=current_params, skip_anonymization=True,
+            api_root=api_root, _pagination=pagination,
         )
-
         if isinstance(response, dict) and "error" in response:
-            log_error(f"Error fetching page {page}", error=response['error'])
             return response
-
-        if not response or not isinstance(response, list) or len(response) == 0:
-            break
-
+        if not isinstance(response, list):
+            return {"error": "Invalid paginated response: expected a list"}
         all_results.extend(response)
-
-        # If we got fewer results than requested per page, we're done
-        if len(response) < params.get("per_page", 100):
+        current = pagination.get("current")
+        if current is not None:
+            seen.add(str(httpx.URL(current)))
+        next_url = pagination.get("next")
+        if not next_url:
             break
-
-        page += 1
+        try:
+            next_identity = str(httpx.URL(next_url))
+        except httpx.InvalidURL:
+            return {"error": "Invalid pagination link"}
+        if next_identity in seen:
+            return {"error": "Pagination cycle detected; no partial result returned"}
+        pagination["url"] = next_url
+        current_params = {}  # The opaque next URL contains the complete query.
+    else:
+        return {"error": f"Pagination exceeded {MAX_PAGINATION_PAGES} pages; no partial result returned"}
 
     # Apply anonymization to the complete result set if needed
     from .config import get_config

@@ -1,16 +1,16 @@
 """Tool-annotation contract (issues #200, #204).
 
 Every registered tool must declare what it does to the world. A read tool says
-``readOnlyHint=True``; a write tool must answer both remaining questions —
-whether it replaces existing data (``destructiveHint``) and whether repeating it
-changes anything (``idempotentHint``).
+``read_only_hint=True``; a write tool must answer both remaining questions —
+whether it replaces existing data (``destructive_hint``) and whether repeating it
+changes anything (``idempotent_hint``).
 
 The point of the first test is that a NEW tool cannot land without making those
 declarations: an unannotated tool fails CI rather than shipping bare, which is
 how #200 happened in the first place. Enumerating the live registry rather than
 a hand-maintained list is what makes that work.
 
-Semantics follow the MCP spec, not a local convention: ``destructiveHint=False``
+Semantics follow the MCP spec, not a local convention: ``destructive_hint=False``
 asserts the tool performs ONLY ADDITIVE updates, so a tool that overwrites grades
 or replaces a page body is destructive even though it deletes nothing.
 """
@@ -30,19 +30,15 @@ from canvas_mcp.server import register_all_tools
 def _all_feature_gated_tools_enabled(monkeypatch):
     """Register the feature-gated tools too, or the gate has a blind spot.
 
-    ``execute_typescript`` (off unless ``EXECUTE_TYPESCRIPT_ENABLED``), Classic
-    Quiz taking (off unless ``QUIZ_TAKING_ENABLED``), and the student write
-    tools (off unless ``STUDENT_WRITE_TOOLS`` lists them) are absent from a
-    default registry. A gate that only sees the default set would
+    ``execute_typescript`` (off unless ``EXECUTE_TYPESCRIPT_ENABLED``) and the
+    student write tools (off unless ``STUDENT_WRITE_TOOLS`` lists them) are
+    absent from a default registry. A gate that only sees the default set would
     pass while the most powerful tool in the server — arbitrary TypeScript
     against the caller's Canvas token — shipped with no annotations at all.
     Coverage has to follow capability, not configuration.
     """
     monkeypatch.setenv("EXECUTE_TYPESCRIPT_ENABLED", "true")
-    monkeypatch.setenv("QUIZ_TAKING_ENABLED", "true")
-    monkeypatch.setenv(
-        "STUDENT_WRITE_TOOLS", ",".join(sorted(STUDENT_WRITE_TOOL_NAMES))
-    )
+    monkeypatch.setenv("STUDENT_WRITE_TOOLS", ",".join(sorted(STUDENT_WRITE_TOOL_NAMES)))
     monkeypatch.setattr(config_module, "_config", None, raising=False)
     yield
     monkeypatch.setattr(config_module, "_config", None, raising=False)
@@ -66,6 +62,7 @@ DESTRUCTIVE = {
     "fix_accessibility_issues",
     # Replaces existing settings/fields.
     "update_assignment",
+    "update_syllabus",
     "update_module",
     "update_module_item",
     "update_page_settings",
@@ -73,25 +70,35 @@ DESTRUCTIVE = {
     # Replaces a file (on_duplicate="overwrite") or a local CSV.
     "upload_course_file",
     "create_student_anonymization_map",
+    # Local (stdio) exports open their target with mode "w": a caller-supplied
+    # filename overwrites whatever is there.
+    "generate_peer_review_report",
+    "extract_peer_review_dataset",
     # "create_*" is not a safe guide: these displace existing state via an
     # option. front_page=True unseats the course's current front page (Canvas
     # allows one); assignment_id attaches a rubric over whatever was there.
     "create_page",
     "create_rubric",
+    "update_rubric",
     "associate_rubric",
+    "create_content_migration",
     # Removals.
     "delete_page",
     "delete_module",
     "delete_module_item",
-    "delete_announcement",
     "delete_announcement_with_confirmation",
+    "delete_assignment_with_confirmation",
     "delete_announcements_by_criteria",
     "bulk_delete_announcements",
-    # Starts can spend an attempt; answer saves replace prior answer state;
-    # submit irreversibly completes the attempt.
-    "start_quiz_attempt",
-    "answer_quiz_questions",
-    "submit_quiz_attempt",
+    # Student calendar/planner: replaces a note's text Canvas keeps no history
+    # of, or removes the caller's own note/event.
+    "update_planner_note",
+    "delete_planner_note",
+    "delete_personal_calendar_event",
+    # Not the mark_conversations_read benign-toggle exception: Canvas syncs a
+    # planner override to the item's "Mark as done" module requirement, so
+    # complete=False un-completes module progress and can re-lock modules.
+    "mark_planner_item_complete",
 }
 
 # Additive: each call adds something and removes nothing.
@@ -108,8 +115,17 @@ ADDITIVE = {
     "send_bulk_messages_from_list",
     "send_conversation",
     "send_peer_review_followup_campaign",
-    "send_peer_review_reminders",
+    "send_peer_review_inbox_messages",
+    # Student Inbox writes: each adds a message, nothing is replaced.
+    "send_message",
+    "reply_to_conversation",
     "mark_conversations_read",
+    # Writes a new local file and refuses an existing path (O_EXCL), so it
+    # never replaces anything; a repeat fails without writing.
+    "download_course_file",
+    # Student calendar/planner: a new note or personal event, nothing replaced.
+    "create_planner_note",
+    "create_personal_calendar_event",
 }
 
 # Repeating the call with the same arguments produces a duplicate.
@@ -126,15 +142,12 @@ NOT_IDEMPOTENT = {
     "grade_with_rubric",
     "update_page_settings",
     "bulk_update_pages",
-    # A delete that is NOT idempotent: it re-queries by criteria and slices
-    # matched[:limit], so an identical retry deletes the NEXT batch. Contrast
-    # bulk_delete_announcements, which takes explicit ids and is idempotent.
-    "delete_announcements_by_criteria",
     "add_module_item",
     "assign_peer_review",
     "associate_rubric",
     "create_announcement",
     "create_assignment",
+    "create_content_migration",
     "create_discussion_topic",
     "create_module",
     "create_page",
@@ -145,9 +158,21 @@ NOT_IDEMPOTENT = {
     "send_bulk_messages_from_list",
     "send_conversation",
     "send_peer_review_followup_campaign",
-    "send_peer_review_reminders",
+    "send_peer_review_inbox_messages",
+    # A repeat sends a second message (send_message always starts a new
+    # conversation; a reply appends another message).
+    "send_message",
+    "reply_to_conversation",
     # Default on_duplicate="rename" makes a NEW file on every call.
     "upload_course_file",
+    # mode="append"/"prepend" adds the same block again on every repeat.
+    "update_syllabus",
+    # Default filename is timestamped to the second, so each repeat writes a
+    # NEW report file.
+    "generate_peer_review_report",
+    # Each call creates another note / event.
+    "create_planner_note",
+    "create_personal_calendar_event",
 }
 
 
@@ -165,15 +190,8 @@ async def test_the_gate_actually_sees_the_feature_gated_tools():
         "EXECUTE_TYPESCRIPT_ENABLED is not reaching the registry — the gate is "
         "blind to the most powerful tool in the server"
     )
-    assert {
-        "start_quiz_attempt",
-        "answer_quiz_questions",
-        "submit_quiz_attempt",
-    } <= names, "QUIZ_TAKING_ENABLED is not reaching the registry"
     missing = STUDENT_WRITE_TOOL_NAMES - names
-    assert (
-        not missing
-    ), f"STUDENT_WRITE_TOOLS not reaching the registry: {sorted(missing)}"
+    assert not missing, f"STUDENT_WRITE_TOOLS not reaching the registry: {sorted(missing)}"
 
 
 @pytest.mark.asyncio
@@ -192,28 +210,28 @@ async def test_every_tool_declares_its_effect_on_the_world():
         if annotations is None:
             undeclared.append(f"{tool.name}: no annotations at all")
             continue
-        if annotations.readOnlyHint:
+        if annotations.read_only_hint:
             continue
-        if annotations.destructiveHint is None:
-            undeclared.append(f"{tool.name}: write tool missing destructiveHint")
-        if annotations.idempotentHint is None:
-            undeclared.append(f"{tool.name}: write tool missing idempotentHint")
+        if annotations.destructive_hint is None:
+            undeclared.append(f"{tool.name}: write tool missing destructive_hint")
+        if annotations.idempotent_hint is None:
+            undeclared.append(f"{tool.name}: write tool missing idempotent_hint")
 
     assert not undeclared, (
-        "every tool must declare readOnlyHint, or both destructiveHint and "
-        "idempotentHint (see issue #204):\n  " + "\n  ".join(sorted(undeclared))
+        "every tool must declare read_only_hint, or both destructive_hint and "
+        "idempotent_hint (see issue #204):\n  " + "\n  ".join(sorted(undeclared))
     )
 
 
 @pytest.mark.asyncio
 async def test_tools_that_replace_data_are_marked_destructive():
-    """destructiveHint=False claims 'additive only' — grades say otherwise."""
+    """destructive_hint=False claims 'additive only' — grades say otherwise."""
     tools = {tool.name: tool for tool in await _registry().list_tools()}
 
     for name in DESTRUCTIVE:
         assert name in tools, f"{name} is no longer registered — update this list"
-        assert tools[name].annotations.destructiveHint is True, (
-            f"{name} replaces existing data, so destructiveHint must be True; "
+        assert tools[name].annotations.destructive_hint is True, (
+            f"{name} replaces existing data, so destructive_hint must be True; "
             "False asserts the tool performs only additive updates"
         )
 
@@ -224,7 +242,7 @@ async def test_additive_tools_are_not_marked_destructive():
 
     for name in ADDITIVE:
         assert name in tools, f"{name} is no longer registered — update this list"
-        assert tools[name].annotations.destructiveHint is False, (
+        assert tools[name].annotations.destructive_hint is False, (
             f"{name} only adds; marking it destructive costs users an "
             "unnecessary confirmation"
         )
@@ -235,25 +253,29 @@ async def test_repeatable_tools_declare_idempotency_honestly():
     tools = {tool.name: tool for tool in await _registry().list_tools()}
 
     for name in NOT_IDEMPOTENT:
-        assert tools[name].annotations.idempotentHint is False, (
-            f"{name} produces a duplicate when repeated, so idempotentHint "
+        assert tools[name].annotations.idempotent_hint is False, (
+            f"{name} produces a duplicate when repeated, so idempotent_hint "
             "must be False — a host may otherwise retry it safely"
         )
 
     # Converge on the same end state AND have no repeat-triggered side effect:
     # edit_page_content notably does not expose notify_of_update, unlike its
     # two siblings above.
-    for name in (
-        "update_assignment",
-        "update_module",
-        "update_discussion_topic",
-        "edit_page_content",
-        "delete_page",
-        "bulk_delete_announcements",
-    ):
-        assert (
-            tools[name].annotations.idempotentHint is True
-        ), f"{name} converges on the same end state when repeated"
+    # delete_announcements_by_criteria used to be the non-idempotent delete
+    # (an identical retry deleted the NEXT batch); since #318 its token is
+    # bound to the exact match set and single-use, so a repeat previews or
+    # refuses, never deletes more.
+    # extract_peer_review_dataset: fixed default filename + mode "w" means a repeat
+    # overwrites the same file. Contrast generate_peer_review_report above.
+    for name in ("update_assignment", "update_module", "update_discussion_topic",
+                 "update_rubric", "edit_page_content", "delete_page", "bulk_delete_announcements",
+                 "delete_announcements_by_criteria", "delete_assignment_with_confirmation",
+                 "extract_peer_review_dataset", "update_planner_note",
+                 "delete_planner_note", "delete_personal_calendar_event",
+                 "mark_planner_item_complete"):
+        assert tools[name].annotations.idempotent_hint is True, (
+            f"{name} converges on the same end state when repeated"
+        )
 
 
 @pytest.mark.asyncio
@@ -261,31 +283,25 @@ async def test_read_tools_are_marked_read_only():
     """Sampled rather than exhaustive: the gate above covers the general case."""
     tools = {tool.name: tool for tool in await _registry().list_tools()}
 
-    for name in (
-        "list_courses",
-        "get_course_details",
-        "check_enrollment",
-        "list_submissions",
-        "get_syllabus",
-        "read_course_file",
-    ):
-        assert (
-            tools[name].annotations.readOnlyHint is True
-        ), f"{name} does not write and should say so"
+    for name in ("list_courses", "get_course_details", "check_enrollment",
+                 "list_submissions", "get_syllabus", "read_course_file"):
+        assert tools[name].annotations.read_only_hint is True, (
+            f"{name} does not write and should say so"
+        )
 
 
 @pytest.mark.asyncio
 async def test_tool_manifest_matches_registry_exactly():
     """tools/TOOL_MANIFEST.json must document exactly the registered tools (#173).
 
-    The manifest drifted to ~24 entries while the registry grew past 99 because
+    The manifest drifted to ~24 entries while the registry grew to 99 because
     nothing failed when a tool shipped undocumented. Same pattern as the
     annotation gate above: enumerate the live registry with every feature flag
     on, and require set equality — a missing manifest entry (new tool, no docs)
     and a stale extra entry (removed/renamed tool) both fail CI.
     """
     manifest_path = Path(__file__).parent.parent / "tools" / "TOOL_MANIFEST.json"
-    manifest = json.loads(manifest_path.read_text())
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest_names = [t["name"] for t in manifest["tools"]]
 
     dupes = {n for n in manifest_names if manifest_names.count(n) > 1}
@@ -304,9 +320,7 @@ async def test_tool_manifest_matches_registry_exactly():
     )
 
     known_categories = {c["id"] for c in manifest["categories"]}
-    bad = [
-        t["name"] for t in manifest["tools"] if t["category"] not in known_categories
-    ]
+    bad = [t["name"] for t in manifest["tools"] if t["category"] not in known_categories]
     assert not bad, f"manifest entries with unknown category: {bad}"
 
 
@@ -315,7 +329,41 @@ async def test_list_courses_boolean_parameters_have_descriptions():
     async with Client(_registry()) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
 
-    properties = tools["list_courses"].inputSchema["properties"]
+    properties = tools["list_courses"].input_schema["properties"]
 
     assert "concluded" in properties["include_concluded"]["description"].lower()
     assert "active" in properties["include_all"]["description"].lower()
+
+
+# Tools whose job is to return one complete piece of Canvas content. Each must
+# tell Claude Code it may return a large result (anthropic/maxResultSizeChars),
+# or the client caps it near 25k tokens and the model sees a cut document.
+FULL_CONTENT_TOOLS = {
+    "get_page_content",
+    "get_syllabus",
+    "get_front_page",
+    "get_assignment_details",
+    "get_discussion_topic_details",
+    "get_discussion_entry_details",
+    "get_discussion_with_replies",
+    "list_discussion_entries",
+    "get_conversation_details",
+    "get_my_submission",
+    "get_my_assignment_scores",
+    "get_quiz_details",
+    "get_calendar_event",
+    "get_rubric",
+    "get_rubric_assessment",
+}
+
+
+@pytest.mark.asyncio
+async def test_full_content_tools_declare_the_large_result_size_on_the_wire():
+    async with Client(_registry()) as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
+
+    missing = FULL_CONTENT_TOOLS - tools.keys()
+    assert not missing, f"full-content tools not registered: {sorted(missing)}"
+    for name in sorted(FULL_CONTENT_TOOLS):
+        meta = tools[name].meta or {}
+        assert meta.get("anthropic/maxResultSizeChars") == 500_000, name

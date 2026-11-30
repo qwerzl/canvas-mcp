@@ -40,20 +40,30 @@ from .core.credentials import (
     set_request_credentials,
 )
 from .core.logging import log_error, log_info, log_warning
+from .core.tool_policy import (
+    ToolPolicyError,
+    apply_tool_policy,
+    policy_notice,
+    resolve_tool_policy,
+)
+from .core.tool_results import install_tool_result_contract
 from .resources import register_resources_and_prompts
 from .tools import (
     register_accessibility_tools,
     register_admin_tools,
     register_code_execution_tools,
+    register_content_migration_tools,
     register_course_tools,
     register_discovery_tools,
     register_educator_assignment_tools,
+    register_educator_course_tools,
     register_educator_discussion_tools,
     register_educator_file_tools,
     register_educator_messaging_tools,
     register_educator_module_tools,
     register_educator_page_crud_tools,
     register_enrollment_tools,
+    register_group_creation_tools,
     register_page_tools,
     register_peer_review_comment_tools,
     register_peer_review_tools,
@@ -65,7 +75,11 @@ from .tools import (
     register_shared_file_tools,
     register_shared_messaging_tools,
     register_shared_module_tools,
-    register_shared_quiz_tools,
+    register_student_calendar_tools,
+    register_student_feed_tools,
+    register_student_grade_tools,
+    register_student_group_tools,
+    register_student_messaging_tools,
     register_student_quiz_tools,
     register_student_tools,
     register_student_write_tools,
@@ -360,8 +374,9 @@ class CanvasCredentialMiddleware:
       fall back to the server's own credentials.
     """
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, *, oauth: bool = False) -> None:
         self.app = app
+        self.oauth = oauth
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -385,6 +400,12 @@ class CanvasCredentialMiddleware:
                 {"status": "ok"},
                 head_only=method == "HEAD",
             )
+            return
+
+        # FastMCP owns OAuth discovery, registration, consent and callbacks.
+        # Its authentication middleware still protects every MCP request.
+        if self.oauth and path.rstrip("/") != "/mcp":
+            await self.app(scope, receive, send)
             return
 
         # --- Admin access-approval routes (intercepted before any token gate) ---
@@ -445,13 +466,20 @@ class CanvasCredentialMiddleware:
                 if not oid:
                     await _send_json_error(send, 401, "Missing verified Entra identity")
                     return
+                # An empty env allowlist admits every tenant identity ONLY under
+                # the explicit opt-in; otherwise it admits no one by itself, so
+                # with the overlay on it means "overlay grants only".
+                any_identity = (
+                    not config.mcp_entra_allowed_oids
+                    and config.mcp_entra_allow_any_tenant_identity
+                )
                 in_env = oid in config.mcp_entra_allowed_oids
                 in_overlay = False
                 store = None
-                if not in_env and config.access_request_enabled:
+                if not (in_env or any_identity) and config.access_request_enabled:
                     store = _access_store(config)
                     in_overlay = store.is_granted(oid) if store else False
-                if config.mcp_entra_allowed_oids and not (in_env or in_overlay):
+                if not (any_identity or in_env or in_overlay):
                     # Send the deny FIRST, so scheduling the access-request email
                     # can never delay or break the 403 (auth boundary: respond,
                     # then notify). The notify is additionally guarded so a
@@ -487,7 +515,7 @@ class CanvasCredentialMiddleware:
                     or claims.get("http://schemas.microsoft.com/identity/claims/scope"),
                     entra_azp=claims.get("azp") or claims.get("appid"),
                 )
-            else:
+            elif not self.oauth:
                 # v1 access-key gate (when configured): reject before touching creds.
                 allowed_keys = config.mcp_access_keys
                 if allowed_keys:
@@ -562,14 +590,19 @@ class CanvasCredentialMiddleware:
             clear_http_request_context()
 
 
-def create_server() -> FastMCP:
+def create_server(*, http: bool = False) -> FastMCP:
     """Create and configure the Canvas MCP server.
 
     fastmcp takes host/port at serve time (run()/uvicorn), not on the
     constructor — see _run_http_server.
     """
     config = get_config()
-    return FastMCP(name=config.mcp_server_name)
+    auth = None
+    if http and config.mcp_auth_mode == "oidc":
+        from .core.oauth import build_oidc_auth
+
+        auth = build_oidc_auth()
+    return FastMCP(name=config.mcp_server_name, auth=auth)
 
 
 def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
@@ -580,6 +613,7 @@ def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
         role: One of "student", "educator", or "all" (default)
     """
     log_info(f"Registering Canvas MCP tools (role: {role})...")
+    install_tool_result_contract(mcp)
 
     # Shared tools — always registered for all roles
     register_course_tools(mcp)
@@ -589,7 +623,6 @@ def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
     register_shared_module_tools(mcp)
     register_shared_file_tools(mcp)
     register_shared_messaging_tools(mcp)
-    register_shared_quiz_tools(mcp)
     register_discovery_tools(mcp)
     # Caller-scoped identity: needs no roster permission, so every profile gets it.
     register_self_identity_tools(mcp)
@@ -597,15 +630,30 @@ def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
     # Student-specific tools
     if role in ("student", "all"):
         register_student_tools(mcp)
+        # Cross-course announcements and activity stream (read-only).
+        register_student_feed_tools(mcp)
+        # Read-only, scoped to groups the caller belongs to (tools/student_groups.py).
+        register_student_group_tools(mcp)
+        # Caller-scoped grade insight (scores + what-if calculator), read-only.
+        register_student_grade_tools(mcp)
+        # Read-only quiz awareness; never takes a quiz or reads questions.
+        register_student_quiz_tools(mcp)
         # Tier 1 writes register only for tools the operator named in
         # STUDENT_WRITE_TOOLS (default: none). See tools/student_write.py.
         register_student_write_tools(mcp)
-        if get_config().quiz_taking_enabled:
-            register_student_quiz_tools(mcp)
+        # Calendar and planner reads; its writes follow the same
+        # STUDENT_WRITE_TOOLS gate. See tools/student_calendar.py.
+        register_student_calendar_tools(mcp)
+        # Inbox: recipient lookup is always on; send_message and
+        # reply_to_conversation are STUDENT_WRITE_TOOLS-gated like the rest.
+        register_student_messaging_tools(mcp)
 
     # Educator-specific tools
     if role in ("educator", "all"):
         register_educator_assignment_tools(mcp)
+        register_educator_course_tools(mcp)
+        register_group_creation_tools(mcp)
+        register_content_migration_tools(mcp)
         register_educator_discussion_tools(mcp)
         register_educator_module_tools(mcp)
         register_educator_file_tools(mcp)
@@ -725,7 +773,7 @@ def main() -> None:
         "--role",
         choices=["student", "educator", "all"],
         default=None,
-        help="Tool profile: student (~39 tools), educator (~90 tools), all (default: all)",
+        help="Tool profile: student (~51 tools), educator (~96 tools), all (default: all)"
     )
     parser.add_argument(
         "--list-grants",
@@ -755,6 +803,17 @@ def main() -> None:
     # request-header keeps the existing per-user model; server is a private,
     # single-user mode for standard bearer-only clients such as Poke.
     if is_http:
+        if config.mcp_auth_mode not in {"access-key", "oidc"}:
+            log_error("MCP_AUTH_MODE must be 'access-key' or 'oidc'")
+            sys.exit(1)
+        if config.mcp_auth_mode == "oidc" and (
+            config.mcp_http_credential_mode != "server"
+            or config.mcp_access_keys
+            or config.entra_auth_enabled
+            or config.mcp_allow_unauthenticated
+        ):
+            log_error("OIDC requires server credential mode and cannot be mixed with access keys or external authentication")
+            sys.exit(1)
         credential_mode = config.mcp_http_credential_mode
         if credential_mode not in VALID_HTTP_CREDENTIAL_MODES:
             log_error("MCP_HTTP_CREDENTIAL_MODE must be 'request-header' or 'server'")
@@ -778,9 +837,9 @@ def main() -> None:
                     "MCP_HTTP_CREDENTIAL_MODE=server"
                 )
                 sys.exit(1)
-            if not config.mcp_access_keys:
+            if not config.mcp_access_keys and config.mcp_auth_mode != "oidc":
                 log_error(
-                    "MCP_ACCESS_KEYS is required when "
+                    "MCP_ACCESS_KEYS or MCP_AUTH_MODE=oidc is required when "
                     "MCP_HTTP_CREDENTIAL_MODE=server"
                 )
                 sys.exit(1)
@@ -829,6 +888,31 @@ def main() -> None:
                 "platform, the identity header is client-spoofable."
             )
             sys.exit(1)
+        if config.entra_auth_enabled and not config.mcp_entra_allowed_oids:
+            # An empty OID allowlist must never mean "every tenant identity" by
+            # omission (FERPA data): require a declaration, as above.
+            if config.mcp_entra_allow_any_tenant_identity:
+                log_warning(
+                    "MCP_ENTRA_ALLOWED_OIDS is empty and "
+                    "MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY=true: every "
+                    "platform-authenticated tenant identity may use this server."
+                    + (" ACCESS_REQUEST_ENABLED has no effect in this mode."
+                       if config.access_request_enabled else "")
+                )
+            elif config.access_request_enabled:
+                log_warning(
+                    "MCP_ENTRA_ALLOWED_OIDS is empty: only identities granted "
+                    "through the access-request overlay may use this server."
+                )
+            else:
+                log_error(
+                    "ENTRA_AUTH_ENABLED=true with an empty MCP_ENTRA_ALLOWED_OIDS. "
+                    "Refusing to start. Set MCP_ENTRA_ALLOWED_OIDS, enable "
+                    "ACCESS_REQUEST_ENABLED for overlay-only access, or set "
+                    "MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY=true to admit every "
+                    "tenant identity deliberately."
+                )
+                sys.exit(1)
         if (
             credential_mode == "request-header"
             and not config.entra_auth_enabled
@@ -926,8 +1010,8 @@ def main() -> None:
         log_info(f"Starting Canvas MCP server in HTTP mode on {args.host}:{args.port}")
         if config.mcp_http_credential_mode == "server":
             log_info(
-                "Credentials: server-held Canvas token behind bearer access "
-                "key; Canvas API URL is server-pinned"
+                f"Credentials: server-held Canvas token behind {config.mcp_auth_mode} "
+                "authentication; Canvas API URL is server-pinned"
             )
         else:
             log_info(
@@ -971,7 +1055,7 @@ def main() -> None:
     log_info("Use Ctrl+C to stop the server")
 
     # Create and configure server
-    mcp = create_server()
+    mcp = create_server(http=is_http)
     # Resolve role: CLI flag > env var > default
     role = args.role or config.canvas_role
     if role not in ("student", "educator", "all"):
@@ -982,7 +1066,35 @@ def main() -> None:
     # profile even when the CLI --role flag overrides the CANVAS_ROLE env var.
     config.canvas_role = role
     log_info(f"Tool profile: {role}")
+
+    # Which side-effect tools may exist at all (GHSA-hmr8). Resolved before
+    # registering so a bad value stops startup instead of serving a guess.
+    try:
+        tool_policy = resolve_tool_policy(
+            config.allowed_write_tools, "http" if is_http else "stdio"
+        )
+    except ToolPolicyError as exc:
+        log_error(str(exc))
+        sys.exit(1)
+
     register_all_tools(mcp, role=role)
+
+    removed_tools = asyncio.run(apply_tool_policy(mcp, tool_policy))
+    served = [tool.name for tool in asyncio.run(mcp.list_tools(run_middleware=False))]
+    notice = policy_notice(tool_policy, served, "http" if is_http else "stdio")
+    if notice:
+        mcp.instructions = notice
+    if tool_policy.enforced:
+        log_info(
+            f"Tool policy ({tool_policy.source}): removed {len(removed_tools)} "
+            "side-effect tool(s) not allowed by ALLOWED_WRITE_TOOLS",
+            removed=", ".join(removed_tools) or "none",
+        )
+    else:
+        log_info(
+            f"Tool policy ({tool_policy.source}): all registered tools available; "
+            "set ALLOWED_WRITE_TOOLS to restrict tools that change Canvas"
+        )
 
     try:
         if is_http:
@@ -1006,28 +1118,34 @@ def main() -> None:
         log_info("Server stopped")
 
 
+def create_http_app(mcp: FastMCP) -> Any:
+    """Build the HTTP app with Canvas context and FastMCP's OAuth boundary."""
+    from starlette.middleware import Middleware
+
+    oauth = get_config().mcp_auth_mode == "oidc"
+    if oauth and mcp.auth is None:
+        raise ValueError("OIDC mode requires a FastMCP auth provider")
+    # Stateless requests retain the caller's ContextVars without stale sessions.
+    # OAuth routes bypass Canvas credentials, but /mcp still reaches FastMCP's
+    # bearer verification before any tool or resource executes.
+    return mcp.http_app(
+        stateless_http=True,
+        middleware=[Middleware(CanvasCredentialMiddleware, oauth=oauth)],
+    )
+
+
 def _run_http_server(mcp: FastMCP, host: str, port: int) -> None:
     """Run the MCP server with HTTP transport and credential middleware."""
     import uvicorn
 
-    # fastmcp: http_app() replaces v1 streamable_http_app(); streamable
-    # HTTP is the default transport and the endpoint stays mounted at /mcp.
-    # CanvasCredentialMiddleware passes lifespan scopes through, so the
-    # inner app's lifespan (required by fastmcp) still runs under uvicorn.
-    #
-    # stateless_http=True: every request is self-contained (Canvas credentials
-    # are installed into request-local context; no tool uses server-initiated
-    # session features), so keeping an in-memory session table only creates a failure
-    # mode — an App Service recycle drops it, and mcp-remote hangs forever on
-    # the resulting stale-session 404 instead of re-initializing (issue #159).
-    starlette_app = mcp.http_app(stateless_http=True)
-    app = CanvasCredentialMiddleware(starlette_app)
+    app = create_http_app(mcp)
 
     config = uvicorn.Config(
         app,
         host=host,
         port=port,
         log_level="info",
+        access_log=False,  # OAuth callbacks contain short-lived credentials.
     )
     server = uvicorn.Server(config)
     import anyio

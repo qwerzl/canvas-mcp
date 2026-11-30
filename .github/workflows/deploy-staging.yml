@@ -3,8 +3,8 @@ name: Deploy to Azure — staging slot
 # Push to the `staging` branch builds + ships to the staging deployment slot of
 # gies-canvas-mcp (host: gies-canvas-mcp-staging9b87.azurewebsites.net). Use this
 # to validate a build against real Entra/Azure config before it reaches main/prod.
-# Promote by merging `staging` -> `main` (which fires deploy-prod), or via an
-# Azure slot swap.
+# Promote by merging `staging` -> `main` and then releasing (a v* tag, or a
+# manual deploy-prod run from main), or via an Azure slot swap.
 on:
   push:
     branches: [staging]
@@ -30,21 +30,21 @@ jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Compute image tag
         id: tag
         run: echo "tag=azure-gies-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Log in to ACR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
       - name: Build and push image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true

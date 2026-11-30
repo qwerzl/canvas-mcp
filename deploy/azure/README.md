@@ -15,7 +15,7 @@ none of this document. Read this only if you intend to run one server that many 
 | File | Purpose |
 |---|---|
 | `README.md` | This specification |
-| `deploy-prod.yml.sample` | GitHub Actions workflow: `main` → Production slot (copy to `.github/workflows/`, fill placeholders) |
+| `deploy-prod.yml.sample` | GitHub Actions workflow: release tag (or manual run from `main`) → Production slot (copy to `.github/workflows/`, fill placeholders) |
 | `deploy-staging.yml.sample` | GitHub Actions workflow: `staging` branch → staging slot |
 | `appsettings.example.json` | App Service app settings for HTTP mode (`az webapp config appsettings set --settings @appsettings.example.json`) |
 | `authsettingsv2.example.json` | Easy Auth `authsettingsV2` config for API/bearer mode (§4.5) |
@@ -78,7 +78,7 @@ flowchart LR
     B -- "HTTPS + Bearer + X-Canvas-Token" --> EA
     MCP -- "per-request caller token" --> CV
 
-    GH["GitHub Actions<br/>main to Production slot<br/>staging branch to staging slot"] -- "build and push" --> ACR
+    GH["GitHub Actions<br/>release tag to Production slot<br/>staging branch to staging slot"] -- "build and push" --> ACR
 ```
 
 **Components**
@@ -121,8 +121,9 @@ Claude Desktop/Code, Codex, VS Code and Cursor via the `mcp-remote` proxy.
 4. **App middleware** (`CanvasCredentialMiddleware`):
    - `ENTRA_AUTH_ENABLED=true` → require a non-empty OID, else `401 "Missing verified Entra identity"`
      (defense in depth: fail closed if the platform header is somehow absent).
-   - If `MCP_ENTRA_ALLOWED_OIDS` is non-empty and the OID is not in it (and not in the optional
-     access-overlay table) → `403 "Identity not authorized for this MCP server"`.
+   - If the OID is not in `MCP_ENTRA_ALLOWED_OIDS` and not in the optional access-overlay table
+     → `403 "Identity not authorized for this MCP server"`. An empty list admits no one by itself;
+     only `MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY=true` admits every tenant identity.
    - Audit-log **only opaque identifiers**: the OID, the `scp` scope claim, and the `azp`/`appid`
      client-app id. The UPN/email claim is deliberately **not** logged — logging it would write PII
      to the app log on every request and bypass `LOG_REDACT_PII`.
@@ -151,9 +152,14 @@ trustworthy *only* because Easy Auth sits in front and strips/replaces it. There
 | `MCP_ENTRA_ALLOWED_OIDS` | *is one of the specific people we approved for this tool* | App |
 | Canvas API token | *may see this specific course/student* | Canvas |
 
-Leaving `MCP_ENTRA_ALLOWED_OIDS` empty means "any platform-authenticated tenant identity". For
-FERPA-relevant data that is usually too broad for an initial rollout; start with an explicit
-allowlist and relax deliberately.
+With Entra auth on, the server refuses to start when `MCP_ENTRA_ALLOWED_OIDS` is empty, unless one
+of these is set:
+
+- `ACCESS_REQUEST_ENABLED=true`: overlay-only mode. Only identities granted through the
+  access-request flow get in.
+- `MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY=true`: every platform-authenticated tenant identity gets in.
+  For FERPA-relevant data that is usually too broad for an initial rollout; start with an explicit
+  allowlist and relax deliberately.
 
 ### 3.5 Legacy access-key mode (v1)
 
@@ -198,7 +204,7 @@ Placeholders: `<app-name>`, `<resource-group>`, `<registry-name>`, `<app-service
 
 ### 4.2 Container image
 
-The repo ships a `Dockerfile` (Python 3.12-slim, non-root `mcp` user). It sets network-facing
+The repo ships a `Dockerfile` (`python:3.14-slim`, pinned by digest, non-root `mcp` user). It sets network-facing
 defaults inside the image:
 
 ```
@@ -286,6 +292,7 @@ ENTRA_AUTH_ENABLED=true
 MCP_ALLOW_UNAUTHENTICATED=true      # the app-level key gate is off; Entra is the gate
 MCP_ENTRA_ALLOWED_OIDS=<oid>,<oid>
 EXECUTE_TYPESCRIPT_ENABLED=false
+ALLOWED_WRITE_TOOLS=none          # read-only; list tools to allow writes (see §6)
 # CANVAS_API_TOKEN must NOT be set — startup guard enforces this
 ```
 
@@ -310,7 +317,7 @@ retire it — get an Owner to grant `AcrPull`, switch to MI pull, then disable t
   "command": "npx",
   "args": [
     "-y", "mcp-remote", "https://<hostname>/mcp",
-    "--header", "X-Canvas-Token:<the user's Canvas token>",
+    "--header-file", "<absolute path to a headers file>",
     "--static-oauth-client-info", "{\"client_id\":\"<client-app-id>\"}",
     "--static-oauth-client-metadata",
     "{\"scope\":\"api://<api-app-id>/access_as_user offline_access\"}"
@@ -318,8 +325,21 @@ retire it — get an Owner to grant `AcrPull`, switch to MI pull, then disable t
 }
 ```
 
-Two non-obvious requirements:
+The headers file holds one `Name: value` per line:
 
+```text
+X-Canvas-Token: <the user's Canvas token>
+```
+
+Three non-obvious requirements:
+
+- **Keep the Canvas token out of `args`.** Other processes on the machine can read every argument
+  from the process list, so a token passed with `--header` is exposed there. With `--header-file`
+  only the file's path appears. Make the file readable only by its owner (`chmod 600` on macOS or
+  Linux). A `${VAR}` placeholder inside a `--header` argument does not help: `mcp-remote` does not
+  expand it, and any substitution happens in the MCP client before launch, so the token still ends
+  up in the arguments. Checked against `mcp-remote` 0.14.3, whose README documents `--header-file`
+  for this purpose.
 - **`offline_access` is mandatory.** Without it Entra mints no refresh token, the session dies about
   hourly, and the forced re-auth then tends to wedge. Entra honours the scope request directly — no
   app-registration change needed.
@@ -398,9 +418,11 @@ and is worth planning for up front.
 | `CANVAS_API_TOKEN` | — | **must be unset** | Startup guard fails closed if set in HTTP mode |
 | `ENTRA_AUTH_ENABLED` | `false` | `true` | Trust the platform `X-MS-CLIENT-PRINCIPAL-ID`. Never set outside App Service-style ingress |
 | `MCP_ALLOW_UNAUTHENTICATED` | `false` | `true` | Required companion to Entra mode; means "external auth is the gate", not "no auth" |
-| `MCP_ENTRA_ALLOWED_OIDS` | empty | explicit list | Empty = any platform-authenticated identity |
+| `MCP_ENTRA_ALLOWED_OIDS` | empty | explicit list | Empty = refuse to start, unless the overlay or the next setting is on |
+| `MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY` | `false` | `false` | `true` + empty list = any platform-authenticated identity |
 | `MCP_ACCESS_KEYS` | empty | empty (v1 only) | Legacy per-person static keys |
 | `EXECUTE_TYPESCRIPT_ENABLED` | `false` | `false` | Opt-in since v1.6.0; still set explicitly on **every slot** |
+| `ALLOWED_WRITE_TOOLS` | unset (HTTP: read-only) | `none`, then only the writes you need | Which tools that change anything exist at all. Unset on HTTP means no Canvas writes, messages, local writes or code execution. `all` allows every Canvas-write and local-write tool but not `execute_typescript`; a comma list allows exactly those. Unknown names stop startup. Set it explicitly on **every slot** |
 | `ENABLE_DATA_ANONYMIZATION` | `true` | policy choice | See §8.3 |
 | `ANONYMIZATION_DEBUG` | `false` | `false` | |
 | `LOG_REDACT_PII` | `true` | `true` | Keep on |
@@ -429,31 +451,37 @@ with an explanatory message rather than silently ignored.
 
 ### 7.1 Branch-to-slot pattern
 
-Two workflows, identical except for branch and slot:
+Two workflows with the same build and deploy steps and different triggers:
 
 | Workflow | Trigger | Target |
 |---|---|---|
 | `deploy-staging.yml` | push to `staging` | `staging` slot |
-| `deploy-prod.yml` | push to `main` (i.e. every merged PR) | `Production` slot |
+| `deploy-prod.yml` | release tag `v*`, or a manual run from `main` | `Production` slot |
+
+Production deploys deliberately rather than on every merge, so a merged pull request (including an
+automated dependency bump) reaches production only through a release or a manual run. A job-level
+`if:` refuses a manual run started from any branch other than `main`.
 
 Both: checkout → compute an image tag from the short commit SHA → `docker/login-action` to the
 registry → `docker/build-push-action` → `azure/webapps-deploy@v3` with a per-slot publish profile.
-Both use `paths-ignore` for `docs/**`, `**.md`, `tools/**` so documentation commits do not trigger a
-deploy, and a `concurrency` group per environment (prod `cancel-in-progress: false`, staging `true`).
+Staging uses `paths-ignore` for `docs/**`, `**.md`, `tools/**` so documentation commits do not
+trigger a deploy. Each environment has its own `concurrency` group (prod `cancel-in-progress: false`,
+staging `true`).
 
 Secrets required: registry username/password (or a service principal if you have the rights), and
 `AZURE_WEBAPP_PUBLISH_PROFILE_PROD` / `_STAGING`.
 
-Promotion: merge `staging` → `main` (fires the prod deploy), or perform an Azure slot swap.
+Promotion: merge `staging` → `main`, then release (push a `v*` tag, or run `deploy-prod.yml` by hand
+from `main`); or perform an Azure slot swap.
 
-Sample workflow (production; the staging variant swaps `main`→`staging` and `Production`→`staging`):
+Sample workflow (production; the staging variant triggers on `push: branches: [staging]` with the
+`paths-ignore` list above, drops the `if:`, and swaps `Production`→`staging`):
 
 ```yaml
 name: Deploy to Azure — production
 on:
   push:
-    branches: [main]
-    paths-ignore: ['docs/**', '**.md', 'tools/**']
+    tags: ['v*']
   workflow_dispatch: {}
 
 concurrency:
@@ -467,6 +495,7 @@ env:
 
 jobs:
   build-and-deploy:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -601,6 +630,7 @@ Two caveats for reviewers:
 - Entra platform auth with an explicit OID allowlist (not empty, not access keys)
 - `CANVAS_API_TOKEN` unset; per-user tokens only
 - `EXECUTE_TYPESCRIPT_ENABLED=false` on all slots
+- `ALLOWED_WRITE_TOOLS` set explicitly on all slots: `none` to start, then only the writes a workflow needs
 - `LOG_REDACT_PII=true`; audit logging on and forwarded
 - Custom institutional hostname with a managed certificate; `httpsOnly=true`
 - Staging slot validated before every production change

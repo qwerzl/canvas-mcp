@@ -39,7 +39,7 @@ jobs:
       # workflow_dispatch github.ref is a branch, so building from it would
       # pack branch bytes and then attest them as if they were the tag.
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag_name) || github.ref }}
           persist-credentials: false
@@ -71,7 +71,7 @@ jobs:
           npx -y @anthropic-ai/mcpb@2.1.2 pack . canvas-mcp.mcpb
 
       - name: Upload bundle for the release job
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canvas-mcp-mcpb
           path: canvas-mcp.mcpb
@@ -90,14 +90,14 @@ jobs:
       attestations: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Same tag as build-mcpb, so release notes describe the shipped bytes.
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag_name) || github.ref }}
           fetch-depth: 0
 
       - name: Download bundle
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: canvas-mcp-mcpb
 
@@ -135,6 +135,10 @@ jobs:
           # Create release body
           echo "## What's New in ${TAG_NAME}" > release_body.md
           echo "" >> release_body.md
+          if [ "$TAG_NAME" = "v1.19.0" ]; then
+            cat .github/release-notes/v1.19.0.md >> release_body.md
+            echo "" >> release_body.md
+          fi
           echo "### Changes" >> release_body.md
           cat release_notes.txt >> release_body.md
           echo "" >> release_body.md

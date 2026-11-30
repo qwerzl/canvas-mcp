@@ -11,6 +11,7 @@ from typing import Any
 from .client import fetch_all_paginated_results, make_canvas_request
 from .csv_safety import csv_safe_cell, rows_to_csv_string
 from .dates import parse_date
+from .validation import numeric_id_error, path_segment_error
 
 
 class PeerReviewAnalyzer:
@@ -27,6 +28,10 @@ class PeerReviewAnalyzer:
         include_submission_details: bool = False
     ) -> dict[str, Any]:
         """Get peer review assignments with clear reviewer-reviewee mapping."""
+        if id_error := numeric_id_error(assignment_id=assignment_id):
+            return {"error": id_error.removeprefix("Error: ")}
+        if segment_error := path_segment_error("course_id", str(course_id)):
+            return {"error": segment_error}
 
         try:
             # Get assignment details
@@ -115,11 +120,15 @@ class PeerReviewAnalyzer:
         group_by_status: bool = True
     ) -> dict[str, Any]:
         """Get detailed analytics on peer review completion rates."""
+        if id_error := numeric_id_error(assignment_id=assignment_id):
+            return {"error": id_error.removeprefix("Error: ")}
+        if segment_error := path_segment_error("course_id", str(course_id)):
+            return {"error": segment_error}
 
         try:
             # Get the assignments data
             assignments_data = await self.get_assignments(
-                course_id, assignment_id, include_names=True
+                course_id, assignment_id, include_names=False
             )
 
             if "error" in assignments_data:
@@ -137,6 +146,10 @@ class PeerReviewAnalyzer:
                 return {"error": f"Failed to get users: {users_response}"}
 
             students = users_response if isinstance(users_response, list) else []
+            student_names = {
+                student.get("id"): student.get("name", "Unknown")
+                for student in students
+            }
 
             # Calculate completion statistics
             reviewer_stats = {}
@@ -149,7 +162,7 @@ class PeerReviewAnalyzer:
                 if reviewer_id not in reviewer_stats:
                     reviewer_stats[reviewer_id] = {
                         "student_id": reviewer_id,
-                        "student_name": assignment.get("reviewer_name", "Unknown"),
+                        "student_name": student_names.get(reviewer_id, "Unknown"),
                         "assigned_count": 0,
                         "completed_count": 0,
                         "pending_reviews": []
@@ -166,12 +179,14 @@ class PeerReviewAnalyzer:
                         assigned_date = parse_date(assignment["assigned_date"])
                         if assigned_date:
                             days_since_assigned = (
-                                datetime.datetime.now(datetime.timezone.utc) - assigned_date
+                                datetime.datetime.now(datetime.UTC) - assigned_date
                             ).days
 
                     reviewer_stats[reviewer_id]["pending_reviews"].append({
                         "reviewee_id": assignment["reviewee_id"],
-                        "reviewee_name": assignment.get("reviewee_name", "Unknown"),
+                        "reviewee_name": student_names.get(
+                            assignment["reviewee_id"], "Unknown"
+                        ),
                         "days_since_assigned": days_since_assigned
                     })
 
