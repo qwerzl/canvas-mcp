@@ -26,7 +26,7 @@ jobs:
       - name: Build locked private-server image
         env:
           IMAGE: ghcr.io/qwerzl/canvas-mcp
-        run: docker build -f deploy/kanidm/Dockerfile -t "$IMAGE:$GITHUB_SHA" .
+        run: docker build --label org.opencontainers.image.source=https://github.com/qwerzl/canvas-mcp -f deploy/kanidm/Dockerfile -t "$IMAGE:$GITHUB_SHA" .
       - name: Publish commit-tagged image
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
