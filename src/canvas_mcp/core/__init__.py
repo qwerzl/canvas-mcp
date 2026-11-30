@@ -1,6 +1,11 @@
 """Core utilities for Canvas MCP server."""
 
-from .cache import get_course_code, get_course_id, refresh_course_cache
+from .cache import (
+    get_course_code,
+    get_course_id,
+    refresh_course_cache,
+    resolve_numeric_course_id,
+)
 from .client import (
     cleanup_http_client,
     fetch_all_paginated_results,
@@ -8,7 +13,6 @@ from .client import (
 )
 from .config import get_config, reset_config, validate_config
 from .dates import format_date, parse_date, truncate_text
-from .types import AnnouncementInfo, AssignmentInfo, CourseInfo, PageInfo
 from .validation import (
     format_error,
     is_error_response,
@@ -23,6 +27,7 @@ __all__ = [
     'get_course_id',
     'get_course_code',
     'refresh_course_cache',
+    'resolve_numeric_course_id',
     'validate_params',
     'validate_parameter',
     'format_error',
@@ -30,10 +35,6 @@ __all__ = [
     'format_date',
     'parse_date',
     'truncate_text',
-    'CourseInfo',
-    'AssignmentInfo',
-    'PageInfo',
-    'AnnouncementInfo',
     'get_config',
     'reset_config',
     'validate_config'

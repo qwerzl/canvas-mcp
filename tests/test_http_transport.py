@@ -1,6 +1,8 @@
 """Tests for HTTP transport: credential middleware, ContextVar flow, and CLI args."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlparse
 
 import pytest
 
@@ -24,11 +26,20 @@ class _FakeConfig:
         mcp_access_keys=frozenset(),
         entra_auth_enabled=False,
         mcp_entra_allowed_oids=frozenset(),
+        access_request_enabled=False,
+        mcp_http_credential_mode="request-header",
+        canvas_api_token="",
+        mcp_entra_allow_any_tenant_identity=False,
     ):
         self.canvas_api_url = canvas_api_url
         self.mcp_access_keys = mcp_access_keys
         self.entra_auth_enabled = entra_auth_enabled
         self.mcp_entra_allowed_oids = mcp_entra_allowed_oids
+        self.access_request_enabled = access_request_enabled
+        self.mcp_http_credential_mode = mcp_http_credential_mode
+        self.canvas_api_token = canvas_api_token
+
+        self.mcp_entra_allow_any_tenant_identity = mcp_entra_allow_any_tenant_identity
 
 # ---------------------------------------------------------------------------
 # ContextVar credential tests
@@ -58,9 +69,7 @@ class TestRequestCredentials:
 
     def test_clear_resets_to_none(self):
         """clear_request_credentials resets to None."""
-        set_request_credentials(
-            RequestCredentials(api_token="t", api_url="u")
-        )
+        set_request_credentials(RequestCredentials(api_token="t", api_url="u"))
         clear_request_credentials()
         assert get_request_credentials() is None
 
@@ -69,6 +78,26 @@ class TestRequestCredentials:
         creds = RequestCredentials(api_token="t", api_url="u")
         with pytest.raises(AttributeError):
             creds.api_token = "other"  # type: ignore[misc]
+
+    def test_repr_and_str_omit_token(self):
+        """The token never appears in repr()/str(); the URL still does."""
+        secret = "synthetic-secret-token-123"
+        creds = RequestCredentials(
+            api_token=secret, api_url="https://canvas.example.com/api/v1"
+        )
+        for text in (repr(creds), str(creds)):
+            assert secret not in text
+            assert "api_token" not in text
+            assert "https://canvas.example.com/api/v1" in text
+        # Hiding the token from repr must not change value semantics.
+        same = RequestCredentials(
+            api_token=secret, api_url="https://canvas.example.com/api/v1"
+        )
+        assert creds == same
+        assert hash(creds) == hash(same)
+        assert creds != RequestCredentials(
+            api_token="other", api_url="https://canvas.example.com/api/v1"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +217,7 @@ class TestCanvasCredentialMiddleware:
     @pytest.mark.asyncio
     async def test_clears_context_after_error(self, middleware):
         """Credentials AND the http-active marker are cleared even if the app raises."""
+
         async def failing_app(scope, receive, send):
             raise ValueError("boom")
 
@@ -218,6 +248,47 @@ class TestCanvasCredentialMiddleware:
         scope = {"type": "lifespan"}
         await middleware(scope, AsyncMock(), AsyncMock())
         assert called["value"] is True
+
+    @pytest.mark.asyncio
+    async def test_concurrent_request_credentials_remain_isolated(self, middleware):
+        observed = {}
+
+        async def capture_app(scope, receive, send):
+            label = scope["path"]
+            before = get_request_credentials().api_token
+            await asyncio.sleep(0)
+            after = get_request_credentials().api_token
+            observed[label] = (before, after)
+
+        middleware.app = capture_app
+        cfg = _FakeConfig()
+        with patch("canvas_mcp.server.get_config", return_value=cfg):
+            await asyncio.gather(
+                middleware(
+                    {
+                        "type": "http",
+                        "path": "/a",
+                        "headers": [(b"x-canvas-token", b"token-a")],
+                    },
+                    AsyncMock(),
+                    AsyncMock(),
+                ),
+                middleware(
+                    {
+                        "type": "http",
+                        "path": "/b",
+                        "headers": [(b"x-canvas-token", b"token-b")],
+                    },
+                    AsyncMock(),
+                    AsyncMock(),
+                ),
+            )
+
+        assert observed == {
+            "/a": ("token-a", "token-a"),
+            "/b": ("token-b", "token-b"),
+        }
+        assert get_request_credentials() is None
 
 
 class TestAccessKeyGate:
@@ -264,7 +335,9 @@ class TestAccessKeyGate:
         send = AsyncMock()
         scope = {
             "type": "http",
-            "headers": [(b"x-canvas-token", b"tok")],  # valid canvas token, but no access key
+            "headers": [
+                (b"x-canvas-token", b"tok")
+            ],  # valid canvas token, but no access key
         }
         cfg = _FakeConfig(mcp_access_keys=frozenset({"key-abc"}))
         with patch("canvas_mcp.server.get_config", return_value=cfg):
@@ -308,6 +381,227 @@ class TestAccessKeyGate:
             await middleware(scope, AsyncMock(), AsyncMock())
 
         assert captured["token"] == "tok"
+
+    @pytest.mark.asyncio
+    async def test_standard_bearer_key_is_accepted(self, middleware):
+        """Poke's Authorization bearer header authenticates the MCP request."""
+        captured = {}
+
+        async def capture_app(scope, receive, send):
+            captured["token"] = get_request_credentials().api_token
+
+        middleware.app = capture_app
+        scope = {
+            "type": "http",
+            "headers": [
+                (b"authorization", b"Bearer key-def"),
+                (b"x-canvas-token", b"canvas-token"),
+            ],
+        }
+        cfg = _FakeConfig(mcp_access_keys=frozenset({"key-abc", "key-def"}))
+        with patch("canvas_mcp.server.get_config", return_value=cfg):
+            await middleware(scope, AsyncMock(), AsyncMock())
+
+        assert captured["token"] == "canvas-token"
+
+    @pytest.mark.asyncio
+    async def test_rotated_bearer_keys_are_both_accepted(self, middleware):
+        accepted = []
+
+        async def capture_app(scope, receive, send):
+            accepted.append(get_request_credentials().api_token)
+
+        middleware.app = capture_app
+        cfg = _FakeConfig(mcp_access_keys=frozenset({"current-key", "next-key"}))
+        for access_key in ("current-key", "next-key"):
+            scope = {
+                "type": "http",
+                "headers": [
+                    (b"authorization", f"Bearer {access_key}".encode()),
+                    (b"x-canvas-token", b"canvas-token"),
+                ],
+            }
+            with patch("canvas_mcp.server.get_config", return_value=cfg):
+                await middleware(scope, AsyncMock(), AsyncMock())
+
+        assert accepted == ["canvas-token", "canvas-token"]
+
+    @pytest.mark.asyncio
+    async def test_malformed_bearer_returns_challenge(self, middleware):
+        send = AsyncMock()
+        scope = {
+            "type": "http",
+            "headers": [
+                (b"authorization", b"Basic abc"),
+                (b"x-canvas-token", b"canvas-token"),
+            ],
+        }
+        cfg = _FakeConfig(mcp_access_keys=frozenset({"key-abc"}))
+        with patch("canvas_mcp.server.get_config", return_value=cfg):
+            await middleware(scope, AsyncMock(), send)
+
+        response_start = send.call_args_list[0][0][0]
+        assert response_start["status"] == 401
+        assert (b"www-authenticate", b'Bearer realm="canvas-mcp"') in response_start[
+            "headers"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_conflicting_bearer_and_legacy_keys_fail_closed(self, middleware):
+        send = AsyncMock()
+        scope = {
+            "type": "http",
+            "headers": [
+                (b"authorization", b"Bearer key-abc"),
+                (b"x-mcp-access-key", b"key-def"),
+                (b"x-canvas-token", b"canvas-token"),
+            ],
+        }
+        cfg = _FakeConfig(mcp_access_keys=frozenset({"key-abc", "key-def"}))
+        with patch("canvas_mcp.server.get_config", return_value=cfg):
+            await middleware(scope, AsyncMock(), send)
+
+        assert send.call_args_list[0][0][0]["status"] == 401
+
+
+class TestServerCredentialMode:
+    @pytest.fixture
+    def middleware(self):
+        from canvas_mcp.server import CanvasCredentialMiddleware
+
+        return CanvasCredentialMiddleware(AsyncMock())
+
+    @pytest.mark.asyncio
+    async def test_bearer_key_uses_server_canvas_token(self, middleware):
+        captured = {}
+
+        async def capture_app(scope, receive, send):
+            creds = get_request_credentials()
+            captured.update(token=creds.api_token, url=creds.api_url)
+
+        middleware.app = capture_app
+        cfg = _FakeConfig(
+            mcp_access_keys=frozenset({"poke-key"}),
+            mcp_http_credential_mode="server",
+            canvas_api_token="server-canvas-token",
+        )
+        scope = {
+            "type": "http",
+            "headers": [
+                (b"authorization", b"Bearer poke-key"),
+                (b"x-poke-user-id", b"00000000-0000-0000-0000-000000000000"),
+            ],
+        }
+        with (
+            patch("canvas_mcp.server.get_config", return_value=cfg),
+            patch("canvas_mcp.server.log_info") as mock_log,
+        ):
+            await middleware(scope, AsyncMock(), AsyncMock())
+
+        assert captured == {
+            "token": "server-canvas-token",
+            "url": "https://canvas.illinois.edu/api/v1",
+        }
+        logged = " ".join(str(call) for call in mock_log.call_args_list)
+        assert "poke-key" not in logged
+        assert "server-canvas-token" not in logged
+        assert "00000000-0000-0000-0000-000000000000" not in logged
+        assert get_request_credentials() is None
+
+    @pytest.mark.asyncio
+    async def test_server_mode_rejects_client_canvas_token(self, middleware):
+        send = AsyncMock()
+        cfg = _FakeConfig(
+            mcp_access_keys=frozenset({"poke-key"}),
+            mcp_http_credential_mode="server",
+            canvas_api_token="server-canvas-token",
+        )
+        scope = {
+            "type": "http",
+            "headers": [
+                (b"authorization", b"Bearer poke-key"),
+                (b"x-canvas-token", b"client-token"),
+            ],
+        }
+        with patch("canvas_mcp.server.get_config", return_value=cfg):
+            await middleware(scope, AsyncMock(), send)
+
+        assert send.call_args_list[0][0][0]["status"] == 400
+
+
+class TestHealthEndpoint:
+    @pytest.mark.asyncio
+    async def test_health_is_public_and_information_minimal(self):
+        from canvas_mcp.server import CanvasCredentialMiddleware
+
+        inner = AsyncMock()
+        middleware = CanvasCredentialMiddleware(inner)
+        send = AsyncMock()
+        await middleware(
+            {"type": "http", "method": "GET", "path": "/healthz", "headers": []},
+            AsyncMock(),
+            send,
+        )
+
+        assert send.call_args_list[0][0][0]["status"] == 200
+        body = send.call_args_list[1][0][0]["body"]
+        assert body == b'{"status":"ok"}'
+        assert b"canvas" not in body.lower()
+        inner.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_health_head_has_no_body(self):
+        from canvas_mcp.server import CanvasCredentialMiddleware
+
+        send = AsyncMock()
+        await CanvasCredentialMiddleware(AsyncMock())(
+            {"type": "http", "method": "HEAD", "path": "/healthz", "headers": []},
+            AsyncMock(),
+            send,
+        )
+
+        response_start = send.call_args_list[0][0][0]
+        response_body = send.call_args_list[1][0][0]
+        assert response_start["status"] == 200
+        assert (b"content-length", b"15") in response_start["headers"]
+        assert response_body["body"] == b""
+
+
+def test_poke_shaped_tools_list_request_uses_only_bearer_key():
+    """End-to-end ASGI discovery works with exactly the headers Poke sends."""
+    from fastmcp import FastMCP
+    from starlette.testclient import TestClient
+
+    from canvas_mcp.server import CanvasCredentialMiddleware
+
+    mcp = FastMCP(name="poke-compat")
+
+    @mcp.tool()
+    async def sample_tool() -> str:
+        return "ok"
+
+    app = CanvasCredentialMiddleware(mcp.http_app(stateless_http=True))
+    cfg = _FakeConfig(
+        mcp_access_keys=frozenset({"poke-key"}),
+        mcp_http_credential_mode="server",
+        canvas_api_token="server-canvas-token",
+    )
+    headers = {
+        "Authorization": "Bearer poke-key",
+        "X-Poke-User-Id": "00000000-0000-0000-0000-000000000000",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    with patch("canvas_mcp.server.get_config", return_value=cfg):
+        with TestClient(app) as client:
+            response = client.post(
+                "/mcp",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+
+    assert response.status_code == 200
+    assert "sample_tool" in response.text
 
 
 # ---------------------------------------------------------------------------
@@ -357,10 +651,40 @@ class TestClientPerRequestCredentials:
             # Verify the URL uses per-request base URL
             mock_client_instance.get.assert_called_once()
             call_args = mock_client_instance.get.call_args
-            assert "per-request.instructure.com" in call_args[0][0]
+            request_url = call_args[0][0]
+            parsed_url = urlparse(request_url)
+            assert parsed_url.hostname == "per-request.instructure.com"
 
             # Client should be closed after use
             mock_client_instance.aclose.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_token_hidden_from_repr_but_still_sent(self):
+        """repr omits the token while the Authorization header still carries it."""
+        secret = "synthetic-secret-token-456"
+        creds = RequestCredentials(
+            api_token=secret, api_url="https://per-request.instructure.com/api/v1"
+        )
+        assert secret not in repr(creds)
+        set_request_credentials(creds)
+
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"id": 1}
+        mock_response.raise_for_status = MagicMock()
+
+        with patch("canvas_mcp.core.client.httpx.AsyncClient") as MockClient:
+            mock_client_instance = AsyncMock()
+            mock_client_instance.get = AsyncMock(return_value=mock_response)
+            mock_client_instance.aclose = AsyncMock()
+            MockClient.return_value = mock_client_instance
+
+            from canvas_mcp.core.client import make_canvas_request
+
+            await make_canvas_request("get", "/users/self")
+
+            headers = MockClient.call_args[1]["headers"]
+            assert headers["Authorization"] == f"Bearer {secret}"
 
     @pytest.mark.asyncio
     async def test_falls_back_to_global_client(self):
@@ -433,6 +757,7 @@ class TestEventLoopChangeDetection:
     def setup_method(self):
         """Reset client globals before each test."""
         import canvas_mcp.core.client as _cm
+
         _cm.http_client = None
         _cm._http_client_loop_ref = None
         _cm._request_semaphore = None
@@ -441,6 +766,7 @@ class TestEventLoopChangeDetection:
     def teardown_method(self):
         """Reset client globals after each test."""
         import canvas_mcp.core.client as _cm
+
         _cm.http_client = None
         _cm._http_client_loop_ref = None
         _cm._request_semaphore = None
@@ -504,7 +830,9 @@ class TestEventLoopChangeDetection:
 
         # Next call must return a fresh client (not the stale one)
         second_client = _get_http_client()
-        assert second_client is not first_client, "Stale client was not replaced when loop weakref died"
+        assert (
+            second_client is not first_client
+        ), "Stale client was not replaced when loop weakref died"
 
     @pytest.mark.asyncio
     async def test_semaphore_recreated_when_stored_loop_gone(self):
@@ -527,7 +855,9 @@ class TestEventLoopChangeDetection:
         assert _cm._semaphore_loop_ref() is None
 
         second_sem = _get_request_semaphore()
-        assert second_sem is not first_sem, "Stale semaphore was not replaced when loop weakref died"
+        assert (
+            second_sem is not first_sem
+        ), "Stale semaphore was not replaced when loop weakref died"
 
     def test_http_client_recreated_across_asyncio_run_calls(self):
         """A fresh client is created in loop B when loop A was closed by asyncio.run().
@@ -559,9 +889,9 @@ class TestEventLoopChangeDetection:
 
         # Weakref to loop A must be dead before loop B can detect the stale state
         assert _cm._http_client_loop_ref is not None
-        assert _cm._http_client_loop_ref() is None, (
-            "Weakref to loop A must be dead after asyncio.run() exits"
-        )
+        assert (
+            _cm._http_client_loop_ref() is None
+        ), "Weakref to loop A must be dead after asyncio.run() exits"
         assert state_a["loop_ref_alive"], "Loop ref should be alive INSIDE loop A"
 
         # Loop B — simulate mcp.run()
@@ -584,12 +914,12 @@ class TestEventLoopChangeDetection:
         asyncio.run(_loop_b())
 
         # The loop weakref must have been live INSIDE loop B (proves fresh client was created)
-        assert state_b["loop_ref_alive"], (
-            "Loop weakref must be alive inside loop B — proves a fresh client was created"
-        )
-        assert state_b["loop_ref_is_current"], (
-            "Loop weakref must point to loop B's running loop"
-        )
+        assert state_b[
+            "loop_ref_alive"
+        ], "Loop weakref must be alive inside loop B — proves a fresh client was created"
+        assert state_b[
+            "loop_ref_is_current"
+        ], "Loop weakref must point to loop B's running loop"
 
     def test_server_startup_resets_globals_after_asyncio_run(self):
         """server.main() resets http_client globals after asyncio.run() token validation.
@@ -627,10 +957,11 @@ class TestCLIArgs:
         """Default transport is stdio."""
         import argparse
 
-
         # We can't easily test main() directly, but we can test the argparse
         parser = argparse.ArgumentParser()
-        parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
+        parser.add_argument(
+            "--transport", choices=["stdio", "streamable-http"], default="stdio"
+        )
         parser.add_argument("--host", default="0.0.0.0")
         parser.add_argument("--port", type=int, default=8819)
         args = parser.parse_args([])
@@ -643,7 +974,9 @@ class TestCLIArgs:
         import argparse
 
         parser = argparse.ArgumentParser()
-        parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
+        parser.add_argument(
+            "--transport", choices=["stdio", "streamable-http"], default="stdio"
+        )
         parser.add_argument("--host", default="0.0.0.0")
         parser.add_argument("--port", type=int, default=8819)
         args = parser.parse_args(["--transport", "streamable-http", "--port", "9000"])
@@ -756,6 +1089,10 @@ class TestHttpAccessKeyStartupGuard:
         monkeypatch.delenv("MCP_ACCESS_KEYS", raising=False)
         monkeypatch.delenv("MCP_ALLOW_UNAUTHENTICATED", raising=False)
         monkeypatch.delenv("ENTRA_AUTH_ENABLED", raising=False)
+        monkeypatch.delenv("MCP_HTTP_CREDENTIAL_MODE", raising=False)
+        monkeypatch.delenv("MCP_ENTRA_ALLOWED_OIDS", raising=False)
+        monkeypatch.delenv("MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY", raising=False)
+        monkeypatch.delenv("ACCESS_REQUEST_ENABLED", raising=False)
         for key, value in env.items():
             monkeypatch.setenv(key, value)
 
@@ -778,9 +1115,7 @@ class TestHttpAccessKeyStartupGuard:
 
     def test_no_keys_with_explicit_optin_starts(self, monkeypatch):
         """No keys but MCP_ALLOW_UNAUTHENTICATED=true -> guard passes (exit 0)."""
-        exc = self._run_main(
-            monkeypatch, env={"MCP_ALLOW_UNAUTHENTICATED": "true"}
-        )
+        exc = self._run_main(monkeypatch, env={"MCP_ALLOW_UNAUTHENTICATED": "true"})
         assert exc.code == 0
 
     def test_entra_enabled_without_optin_exits_nonzero(self, monkeypatch):
@@ -797,22 +1132,119 @@ class TestHttpAccessKeyStartupGuard:
         assert exc.code == 1
 
     def test_entra_enabled_with_optin_starts(self, monkeypatch):
-        """ENTRA_AUTH_ENABLED=true + MCP_ALLOW_UNAUTHENTICATED=true -> starts (exit 0)."""
+        """Entra + external-auth opt-in + a non-empty OID allowlist -> starts (exit 0)."""
         exc = self._run_main(
             monkeypatch,
             env={
                 "ENTRA_AUTH_ENABLED": "true",
                 "MCP_ALLOW_UNAUTHENTICATED": "true",
+                "MCP_ENTRA_ALLOWED_OIDS": "oid-alice",
+            },
+        )
+        assert exc.code == 0
+
+    def test_entra_empty_allowlist_without_any_identity_optin_exits_nonzero(self, monkeypatch):
+        """Entra + empty MCP_ENTRA_ALLOWED_OIDS and no opt-in -> refuse to start."""
+        exc = self._run_main(
+            monkeypatch,
+            env={"ENTRA_AUTH_ENABLED": "true", "MCP_ALLOW_UNAUTHENTICATED": "true"},
+        )
+        assert exc.code == 1
+
+    def test_entra_empty_allowlist_with_any_identity_optin_starts(self, monkeypatch):
+        exc = self._run_main(
+            monkeypatch,
+            env={
+                "ENTRA_AUTH_ENABLED": "true",
+                "MCP_ALLOW_UNAUTHENTICATED": "true",
+                "MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY": "true",
+            },
+        )
+        assert exc.code == 0
+
+    def test_entra_empty_allowlist_with_access_overlay_starts(self, monkeypatch):
+        """Empty env list + overlay on is the overlay-only mode: a valid config."""
+        exc = self._run_main(
+            monkeypatch,
+            env={
+                "ENTRA_AUTH_ENABLED": "true",
+                "MCP_ALLOW_UNAUTHENTICATED": "true",
+                "ACCESS_REQUEST_ENABLED": "true",
             },
         )
         assert exc.code == 0
 
     def test_keys_configured_starts(self, monkeypatch):
         """MCP_ACCESS_KEYS configured -> guard passes regardless of opt-in (exit 0)."""
+        exc = self._run_main(monkeypatch, env={"MCP_ACCESS_KEYS": "key-abc,key-def"})
+        assert exc.code == 0
+
+    def test_request_header_mode_rejects_server_canvas_token(self, monkeypatch):
         exc = self._run_main(
-            monkeypatch, env={"MCP_ACCESS_KEYS": "key-abc,key-def"}
+            monkeypatch,
+            env={
+                "MCP_HTTP_CREDENTIAL_MODE": "request-header",
+                "CANVAS_API_TOKEN": "must-not-fallback",
+                "MCP_ACCESS_KEYS": "key-abc",
+            },
+        )
+        assert exc.code == 1
+
+    def test_server_mode_requires_canvas_token(self, monkeypatch):
+        exc = self._run_main(
+            monkeypatch,
+            env={
+                "MCP_HTTP_CREDENTIAL_MODE": "server",
+                "MCP_ACCESS_KEYS": "poke-key",
+            },
+        )
+        assert exc.code == 1
+
+    def test_server_mode_requires_access_key(self, monkeypatch):
+        exc = self._run_main(
+            monkeypatch,
+            env={
+                "MCP_HTTP_CREDENTIAL_MODE": "server",
+                "CANVAS_API_TOKEN": "canvas-token",
+            },
+        )
+        assert exc.code == 1
+
+    def test_server_mode_valid_configuration_starts(self, monkeypatch):
+        exc = self._run_main(
+            monkeypatch,
+            env={
+                "MCP_HTTP_CREDENTIAL_MODE": "server",
+                "CANVAS_API_TOKEN": "canvas-token",
+                "MCP_ACCESS_KEYS": "poke-key,next-key",
+            },
         )
         assert exc.code == 0
+
+    @pytest.mark.parametrize(
+        "conflict",
+        [
+            {"MCP_ALLOW_UNAUTHENTICATED": "true"},
+            {"ENTRA_AUTH_ENABLED": "true"},
+            {"ACCESS_REQUEST_ENABLED": "true"},
+        ],
+    )
+    def test_server_mode_rejects_conflicting_auth_modes(self, monkeypatch, conflict):
+        env = {
+            "MCP_HTTP_CREDENTIAL_MODE": "server",
+            "CANVAS_API_TOKEN": "canvas-token",
+            "MCP_ACCESS_KEYS": "poke-key",
+            **conflict,
+        }
+        exc = self._run_main(monkeypatch, env=env)
+        assert exc.code == 1
+
+    def test_invalid_credential_mode_exits_nonzero(self, monkeypatch):
+        exc = self._run_main(
+            monkeypatch,
+            env={"MCP_HTTP_CREDENTIAL_MODE": "something-else"},
+        )
+        assert exc.code == 1
 
 
 # ---------------------------------------------------------------------------
@@ -905,8 +1337,8 @@ class TestEntraPlatformAuth:
         assert send.call_args_list[0][0][0]["status"] == 403
 
     @pytest.mark.asyncio
-    async def test_empty_allowlist_allows_any_platform_identity(self, middleware):
-        """Empty allowlist -> any platform-authenticated identity proceeds."""
+    async def test_empty_allowlist_allows_any_identity_only_with_explicit_optin(self, middleware):
+        """Empty allowlist + MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY -> any identity proceeds."""
         captured = {}
 
         async def capture_app(scope, receive, send):
@@ -918,12 +1350,280 @@ class TestEntraPlatformAuth:
             "type": "http",
             "headers": [
                 (b"x-ms-client-principal-id", b"oid-anyone"),
+                (
+                    b"x-ms-client-principal",
+                    _principal_header({"scp": "access_as_user"}),
+                ),
+                (b"x-canvas-token", b"tok"),
+            ],
+        }
+        cfg = _FakeConfig(
+            entra_auth_enabled=True,
+            mcp_entra_allowed_oids=frozenset(),
+            mcp_entra_allow_any_tenant_identity=True,
+        )
+        with patch("canvas_mcp.server.get_config", return_value=cfg):
+            await middleware(scope, AsyncMock(), AsyncMock())
+
+        assert captured["token"] == "tok"
+
+    @pytest.mark.asyncio
+    async def test_any_identity_optin_does_not_open_a_non_empty_allowlist(self, middleware):
+        """The opt-in applies only to an EMPTY list; a listed server stays listed."""
+        inner = AsyncMock()
+        middleware.app = inner
+        send = AsyncMock()
+        scope = {
+            "type": "http",
+            "headers": [
+                (b"x-ms-client-principal-id", b"oid-mallory"),
+                (b"x-ms-client-principal", _principal_header({"scp": "access_as_user"})),
+                (b"x-canvas-token", b"tok"),
+            ],
+        }
+        cfg = _FakeConfig(
+            entra_auth_enabled=True,
+            mcp_entra_allowed_oids=frozenset({"oid-alice"}),
+            mcp_entra_allow_any_tenant_identity=True,
+        )
+        with patch("canvas_mcp.server.get_config", return_value=cfg):
+            await middleware(scope, AsyncMock(), send)
+
+        inner.assert_not_called()
+        assert send.call_args_list[0][0][0]["status"] == 403
+
+    @pytest.mark.asyncio
+    async def test_any_identity_optin_still_requires_an_identity(self, middleware):
+        inner = AsyncMock()
+        middleware.app = inner
+        send = AsyncMock()
+        scope = {"type": "http", "headers": [(b"x-canvas-token", b"tok")]}
+        cfg = _FakeConfig(
+            entra_auth_enabled=True,
+            mcp_entra_allowed_oids=frozenset(),
+            mcp_entra_allow_any_tenant_identity=True,
+        )
+        with patch("canvas_mcp.server.get_config", return_value=cfg):
+            await middleware(scope, AsyncMock(), send)
+
+        inner.assert_not_called()
+        assert send.call_args_list[0][0][0]["status"] == 401
+
+    @pytest.mark.asyncio
+    async def test_empty_allowlist_without_optin_returns_403(self, middleware):
+        """Empty allowlist and no opt-in -> deny. Startup refuses this config too;
+        the middleware fails closed on its own as a second line."""
+        inner = AsyncMock()
+        middleware.app = inner
+        send = AsyncMock()
+        scope = {
+            "type": "http",
+            "headers": [
+                (b"x-ms-client-principal-id", b"oid-anyone"),
                 (b"x-ms-client-principal", _principal_header({"scp": "access_as_user"})),
                 (b"x-canvas-token", b"tok"),
             ],
         }
         cfg = _FakeConfig(entra_auth_enabled=True, mcp_entra_allowed_oids=frozenset())
         with patch("canvas_mcp.server.get_config", return_value=cfg):
-            await middleware(scope, AsyncMock(), AsyncMock())
+            await middleware(scope, AsyncMock(), send)
 
-        assert captured["token"] == "tok"
+        inner.assert_not_called()
+        assert send.call_args_list[0][0][0]["status"] == 403
+
+
+# ---------------------------------------------------------------------------
+# Self-service access-approval overlay: gate union + admin route intercept
+# ---------------------------------------------------------------------------
+
+
+class TestAccessOverlayGate:
+    @pytest.fixture
+    def middleware(self):
+        from canvas_mcp.server import CanvasCredentialMiddleware
+
+        return CanvasCredentialMiddleware(AsyncMock())
+
+    def _cfg(self, **kw):
+        # Minimal config double with feature enabled + an in-memory store.
+        from types import SimpleNamespace
+
+        base = {
+            "entra_auth_enabled": True,
+            "mcp_entra_allowed_oids": frozenset({"oid-env"}),
+            "canvas_api_url": "https://c.edu/api/v1",
+            "mcp_access_keys": frozenset(),
+            "mcp_http_credential_mode": "request-header",
+            "canvas_api_token": "",
+            "access_request_enabled": True,
+            "access_token_secret": "s",
+            "access_table_account": "acct",
+            "access_admin_emails": ["a@x"],
+            "access_approve_base_url": "https://h.edu",
+            "acs_endpoint": "https://acs",
+            "acs_sender": "x@d",
+            "access_notify_cooldown_hours": 24,
+            "mcp_entra_allow_any_tenant_identity": False,
+        }
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def _scope(self, oid: bytes):
+        return {"type": "http", "path": "/mcp", "headers": [
+            (b"x-ms-client-principal-id", oid),
+            (b"x-ms-client-principal", _principal_header(
+                {"scp": "x", "name": "N", "preferred_username": "n@x.edu"})),
+            (b"x-canvas-token", b"tok")]}
+
+    @pytest.mark.asyncio
+    async def test_empty_env_list_with_overlay_denies_ungranted_oid(self, middleware):
+        """Overlay on + empty env allowlist means overlay-only, not any identity."""
+        from canvas_mcp.core.access.store import AccessStore, InMemoryBackend
+        store = AccessStore(InMemoryBackend(), cache_ttl_seconds=0)
+        inner = AsyncMock()
+        middleware.app = inner
+        send = AsyncMock()
+        with patch("canvas_mcp.server.get_config",
+                   return_value=self._cfg(mcp_entra_allowed_oids=frozenset())), \
+             patch("canvas_mcp.server._access_store", return_value=store), \
+             patch("canvas_mcp.server._schedule_notify") as sched:
+            await middleware(self._scope(b"oid-stranger"), AsyncMock(), send)
+        inner.assert_not_called()
+        assert send.call_args_list[0][0][0]["status"] == 403
+        sched.assert_called_once()  # the access-request email still goes out
+
+    @pytest.mark.asyncio
+    async def test_empty_env_list_with_overlay_admits_granted_oid(self, middleware):
+        from canvas_mcp.core.access.store import AccessStore, InMemoryBackend, Requester
+        store = AccessStore(InMemoryBackend(), cache_ttl_seconds=0)
+        store.grant(Requester("oid-granted", "g@x", "G"), jti="j1")
+        inner = AsyncMock()
+        middleware.app = inner
+        with patch("canvas_mcp.server.get_config",
+                   return_value=self._cfg(mcp_entra_allowed_oids=frozenset())), \
+             patch("canvas_mcp.server._access_store", return_value=store):
+            await middleware(self._scope(b"oid-granted"), AsyncMock(), AsyncMock())
+        inner.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_any_identity_optin_with_overlay_skips_overlay_lookup(self, middleware):
+        """Tenant-wide mode admits without consulting the overlay store."""
+        inner = AsyncMock()
+        middleware.app = inner
+        with patch("canvas_mcp.server.get_config",
+                   return_value=self._cfg(mcp_entra_allowed_oids=frozenset(),
+                                          mcp_entra_allow_any_tenant_identity=True)), \
+             patch("canvas_mcp.server._access_store") as store_factory:
+            await middleware(self._scope(b"oid-anyone"), AsyncMock(), AsyncMock())
+        inner.assert_called_once()
+        store_factory.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_empty_env_list_with_overlay_store_unavailable_denies(self, middleware):
+        """No store (feature not ready) -> nobody is granted -> deny, never open."""
+        inner = AsyncMock()
+        middleware.app = inner
+        send = AsyncMock()
+        with patch("canvas_mcp.server.get_config",
+                   return_value=self._cfg(mcp_entra_allowed_oids=frozenset())), \
+             patch("canvas_mcp.server._access_store", return_value=None):
+            await middleware(self._scope(b"oid-stranger"), AsyncMock(), send)
+        inner.assert_not_called()
+        assert send.call_args_list[0][0][0]["status"] == 403
+
+    @pytest.mark.asyncio
+    async def test_overlay_oid_is_authorized(self, middleware):
+        from canvas_mcp.core.access.store import AccessStore, InMemoryBackend, Requester
+
+        store = AccessStore(InMemoryBackend(), cache_ttl_seconds=0)
+        store.grant(Requester("oid-new", "j@x", "Jane"), jti="j1")
+        captured = {}
+
+        async def inner(scope, receive, send):
+            captured["ran"] = True
+
+        middleware.app = inner
+        scope = {
+            "type": "http",
+            "path": "/mcp",
+            "headers": [
+                (b"x-ms-client-principal-id", b"oid-new"),
+                (b"x-ms-client-principal", _principal_header({"scp": "x"})),
+                (b"x-canvas-token", b"tok"),
+            ],
+        }
+        with (
+            patch("canvas_mcp.server.get_config", return_value=self._cfg()),
+            patch("canvas_mcp.server._access_store", return_value=store),
+        ):
+            await middleware(scope, AsyncMock(), AsyncMock())
+        assert captured.get("ran") is True  # overlay grant -> allowed
+
+    @pytest.mark.asyncio
+    async def test_unlisted_oid_403_and_schedules_notify(self, middleware):
+        from canvas_mcp.core.access.store import AccessStore, InMemoryBackend
+
+        store = AccessStore(InMemoryBackend(), cache_ttl_seconds=0)
+        send = AsyncMock()
+        scope = {
+            "type": "http",
+            "path": "/mcp",
+            "headers": [
+                (b"x-ms-client-principal-id", b"oid-unknown"),
+                (
+                    b"x-ms-client-principal",
+                    _principal_header(
+                        {
+                            "scp": "x",
+                            "name": "Stranger",
+                            "preferred_username": "s@x.edu",
+                        }
+                    ),
+                ),
+                (b"x-canvas-token", b"tok"),
+            ],
+        }
+        with (
+            patch("canvas_mcp.server.get_config", return_value=self._cfg()),
+            patch("canvas_mcp.server._access_store", return_value=store),
+            patch("canvas_mcp.server._schedule_notify") as sched,
+        ):
+            await middleware(scope, AsyncMock(), send)
+        assert send.call_args_list[0][0][0]["status"] == 403
+        sched.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_approve_path_served_without_canvas_token(self, middleware):
+        from canvas_mcp.core.access.store import AccessStore, InMemoryBackend
+
+        store = AccessStore(InMemoryBackend(), cache_ttl_seconds=0)
+        send = AsyncMock()
+        scope = {
+            "type": "http",
+            "path": "/admin/access/approve",
+            "query_string": b"token=garbage",
+            "headers": [],
+        }
+        with (
+            patch("canvas_mcp.server.get_config", return_value=self._cfg()),
+            patch("canvas_mcp.server._access_store", return_value=store),
+        ):
+            await middleware(scope, AsyncMock(), send)
+        status = send.call_args_list[0][0][0]["status"]
+        assert status == 200  # served by route handler, not the 401 token gate
+
+    @pytest.mark.asyncio
+    async def test_admin_path_404_when_feature_disabled(self, middleware):
+        send = AsyncMock()
+        scope = {
+            "type": "http",
+            "path": "/admin/access/approve",
+            "query_string": b"",
+            "headers": [],
+        }
+        with patch(
+            "canvas_mcp.server.get_config",
+            return_value=self._cfg(access_request_enabled=False),
+        ):
+            await middleware(scope, AsyncMock(), send)
+        assert send.call_args_list[0][0][0]["status"] == 404

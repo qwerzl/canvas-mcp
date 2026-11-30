@@ -1,11 +1,11 @@
 ---
 name: canvas-accessibility-auditor
-description: Accessibility audit and remediation for Canvas LMS courses. Scans content for WCAG violations, generates prioritized reports, guides fixes, and verifies remediation. Use when asked to "audit accessibility", "check WCAG compliance", "fix accessibility issues", or "run accessibility review".
+description: Accessibility audit and remediation for Canvas LMS courses. Scans content for WCAG-oriented issues, generates prioritized reports, guides fixes, and verifies remediation. Use when asked to "audit accessibility", "check WCAG", "fix accessibility issues", or "run accessibility review".
 ---
 
 # Canvas Accessibility Auditor
 
-Full accessibility audit cycle for Learning Designers: scan course content, generate prioritized report, guide remediation of fixable issues, re-scan to verify fixes, produce compliance summary.
+Full accessibility audit cycle for Learning Designers: scan course content, generate a prioritized report, guide remediation of fixable issues, re-scan to verify fixes, and produce an accessibility review summary.
 
 ## Prerequisites
 
@@ -92,10 +92,10 @@ Present issues sorted by priority:
 For each auto-fixable issue, walk the user through the fix:
 
 **For missing alt text:**
-1. Call `get_page_content(course_identifier, page_url)` to retrieve the HTML
+1. Call `get_page_content(course_identifier, page_url)` to retrieve the HTML, and `get_page_details(course_identifier, page_url)` for its `updated_at` (ISO 8601; `get_page_content` does not return it)
 2. Identify the `<img>` tags without alt attributes
 3. Ask the user for alt text descriptions (or suggest based on surrounding context)
-4. Call `edit_page_content(course_identifier, page_url, new_content)` with corrected HTML
+4. Call `edit_page_content(course_identifier, page_url, find="<the img tag>", replace="<the tag with alt>", expect_updated_at="<updated_at you read>")` once per fix, so a concurrent edit is refused instead of overwritten. Each edit changes `updated_at`: call `get_page_details` again before the next fix (or make all the page's fixes in one call)
 
 **For non-descriptive links:**
 1. Retrieve the page content
@@ -127,12 +127,12 @@ scan_course_content_accessibility(course_identifier, "pages")
 
 Report: "Fixed 8/12 issues. 4 remaining require manual review."
 
-### 6. Generate Compliance Summary
+### 6. Generate Accessibility Review Summary
 
 Produce a final summary suitable for stakeholder reporting:
 
 ```
-## Accessibility Compliance Summary
+## Accessibility Review Summary
 
 **Course:** [Course Name]
 **Audit Date:** [date]
@@ -143,7 +143,7 @@ Produce a final summary suitable for stakeholder reporting:
 - Automated issues found: 12
 - Issues remediated: 8
 - Issues requiring manual review: 4
-- WCAG Level A compliance: Partial (manual review items remain)
+- Automated WCAG-oriented checks: Partial pass (manual review items remain)
 
 ### Remediation Actions Taken
 - Added alt text to 5 images
@@ -187,7 +187,7 @@ Manual review of color contrast and multimedia is recommended before publishing.
 - **Cannot check:** Color contrast, video captions, PDF accessibility, audio descriptions, keyboard navigation
 - **These are flagged** as "manual review required" in every report
 - **Remediation is per-page:** Each fix requires a full page content read and write cycle
-- **No undo:** Page edits via the API do not create Canvas revision history -- back up pages before bulk fixes
+- **Undo is per page:** Canvas keeps page revisions, so a page edit can be rolled back in the page history. Assignment and syllabus bodies have no revision history -- save a copy before editing those
 
 ## Notes
 

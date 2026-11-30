@@ -9,21 +9,30 @@ academic tracking.
 
 Supports two transport modes:
 - stdio (default): Local process communication, credentials from .env
-- streamable-http: HTTP server, per-request token via X-Canvas-Token header;
-  the Canvas API URL is pinned by server config (CANVAS_API_URL), not the client.
+- streamable-http: HTTP server with either per-request X-Canvas-Token
+  credentials or one server-held Canvas token; the Canvas API URL is always
+  pinned by server config (CANVAS_API_URL), not the client.
 """
 
 import argparse
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import sys
+import time
+import uuid
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 
-from .core.config import get_config, validate_config
+from .core.config import (
+    VALID_HTTP_CREDENTIAL_MODES,
+    get_config,
+    validate_canvas_url_scheme,
+    validate_config,
+)
 from .core.credentials import (
     RequestCredentials,
     clear_http_request_context,
@@ -31,57 +40,172 @@ from .core.credentials import (
     set_request_credentials,
 )
 from .core.logging import log_error, log_info, log_warning
+from .core.tool_policy import (
+    ToolPolicyError,
+    apply_tool_policy,
+    policy_notice,
+    resolve_tool_policy,
+)
+from .core.tool_results import install_tool_result_contract
 from .resources import register_resources_and_prompts
 from .tools import (
     register_accessibility_tools,
     register_admin_tools,
     register_code_execution_tools,
+    register_content_migration_tools,
     register_course_tools,
     register_discovery_tools,
     register_educator_assignment_tools,
+    register_educator_course_tools,
     register_educator_discussion_tools,
     register_educator_file_tools,
     register_educator_messaging_tools,
     register_educator_module_tools,
     register_educator_page_crud_tools,
     register_enrollment_tools,
+    register_group_creation_tools,
     register_page_tools,
     register_peer_review_comment_tools,
     register_peer_review_tools,
     register_rubric_tools,
+    register_self_identity_tools,
     register_shared_assignment_tools,
     register_shared_content_tools,
     register_shared_discussion_tools,
     register_shared_file_tools,
     register_shared_messaging_tools,
     register_shared_module_tools,
-    register_shared_quiz_tools,
+    register_student_calendar_tools,
+    register_student_feed_tools,
+    register_student_grade_tools,
+    register_student_group_tools,
+    register_student_messaging_tools,
     register_student_quiz_tools,
     register_student_tools,
+    register_student_write_tools,
 )
 
 
-async def _send_json_error(send: Any, status: int, message: str) -> None:
+async def _send_json_response(
+    send: Any,
+    status: int,
+    payload: dict[str, Any],
+    *,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+    head_only: bool = False,
+) -> None:
+    """Emit a small ASGI JSON response without exposing server state."""
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    if extra_headers:
+        headers.extend(extra_headers)
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": b"" if head_only else body})
+
+
+async def _send_json_error(
+    send: Any,
+    status: int,
+    message: str,
+    *,
+    bearer_challenge: bool = False,
+) -> None:
     """Emit a minimal ASGI JSON error response (used to fail closed)."""
-    body = json.dumps({"error": message}).encode("utf-8")
-    await send({
-        "type": "http.response.start",
-        "status": status,
-        "headers": [
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(body)).encode("ascii")),
-        ],
-    })
-    await send({"type": "http.response.body", "body": body})
+    extra = (
+        [(b"www-authenticate", b'Bearer realm="canvas-mcp"')]
+        if bearer_challenge
+        else None
+    )
+    await _send_json_response(send, status, {"error": message}, extra_headers=extra)
+
+
+# The only public (pre-auth) route posts a form containing one short signed
+# token. 8 KiB is far more than that and far less than a useful memory-pressure
+# lever for an unauthenticated caller.
+_MAX_PUBLIC_BODY_BYTES = 8 * 1024
+
+
+def _declared_content_length(headers: Any) -> int | None:
+    """Parse Content-Length from raw ASGI headers, or None if absent/unparseable."""
+    for name, value in headers or []:
+        if name.lower() == b"content-length":
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+async def _read_body(receive: Any, max_bytes: int | None = None) -> bytes | None:
+    """Read an ASGI request body, optionally refusing bodies over ``max_bytes``.
+
+    Returns ``None`` when the cap is exceeded. The check runs per chunk rather
+    than on the assembled body, so an oversized or chunked upload is abandoned
+    while it streams instead of being buffered first — and because the caller on
+    the public route is unauthenticated, the accumulated bytes are dropped rather
+    than kept for a request that will be rejected anyway.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        msg = await receive()
+        chunk = msg.get("body", b"")
+        if max_bytes is not None:
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+        chunks.append(chunk)
+        if not msg.get("more_body", False):
+            break
+    return b"".join(chunks)
 
 
 def _access_key_ok(presented: str, allowed: frozenset[str]) -> bool:
     """Constant-time check of a presented access key against the allowed set."""
     if not presented:
         return False
-    # compare_digest against each key; the any() still runs every comparison's
-    # constant-time op, avoiding early-exit timing leaks on the matched key.
-    return any(hmac.compare_digest(presented, key) for key in allowed)
+    # Compare against every configured key even after a match, so rotation does
+    # not expose which position matched through early-exit timing.
+    matched = False
+    for key in allowed:
+        matched |= hmac.compare_digest(presented, key)
+    return matched
+
+
+def _presented_access_key(headers: dict[bytes, bytes]) -> tuple[str, str | None]:
+    """Read a standard bearer key, with legacy header compatibility.
+
+    Returns ``(key, error)``. Supplying both forms is allowed only when they
+    match, so a proxy-injected header cannot silently override the credential
+    the client believes it sent.
+    """
+    legacy = (
+        headers.get(b"x-mcp-access-key", b"").decode("utf-8", errors="ignore").strip()
+    )
+    raw_authorization = (
+        headers.get(b"authorization", b"").decode("utf-8", errors="ignore").strip()
+    )
+    bearer = ""
+    if raw_authorization:
+        parts = raw_authorization.split()
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+            return "", "Malformed Authorization bearer credential"
+        bearer = parts[1]
+
+    if bearer and legacy and not hmac.compare_digest(bearer, legacy):
+        return "", "Conflicting access credentials"
+    return bearer or legacy, None
+
+
+def _poke_user_audit_id(headers: dict[bytes, bytes]) -> str | None:
+    """Return a non-reversible short handle for Poke's untrusted user header."""
+    raw = headers.get(b"x-poke-user-id", b"").decode("utf-8", errors="ignore").strip()
+    if not raw:
+        return None
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def _client_principal_id(headers: dict[bytes, bytes]) -> str | None:
@@ -91,7 +215,11 @@ def _client_principal_id(headers: dict[bytes, bytes]) -> str | None:
     validates the token; external callers cannot spoof it (the platform strips
     inbound ``X-MS-*`` headers). Empty/absent → ``None``.
     """
-    pid = headers.get(b"x-ms-client-principal-id", b"").decode("utf-8", errors="ignore").strip()
+    pid = (
+        headers.get(b"x-ms-client-principal-id", b"")
+        .decode("utf-8", errors="ignore")
+        .strip()
+    )
     return pid or None
 
 
@@ -115,25 +243,140 @@ def _client_principal_claims(headers: dict[bytes, bytes]) -> dict[str, str]:
         return {}
 
 
-class CanvasCredentialMiddleware:
-    """ASGI middleware that extracts the caller's Canvas token from headers.
+_ADMIN_APPROVE_PATH = "/admin/access/approve"
+_ADMIN_CONFIRM_PATH = "/admin/access/confirm"
 
-    For each incoming HTTP request, reads X-Canvas-Token and combines it with
-    the server-pinned CANVAS_API_URL so make_canvas_request uses the caller's
-    own Canvas token instead of any server .env token.
+
+_overlay_store = None
+
+
+def _access_store(config: Any) -> Any:
+    """Build the overlay store once and reuse it across requests.
+
+    The store's ``is_granted`` TTL cache is per-instance, so it only works if
+    the instance survives between requests — rebuilding per request also re-ran
+    ``create_table_if_not_exists`` and a fresh credential/client every time.
+    Returns None until it can be built (feature off / azure unavailable), and
+    retries on the next call so a transient build failure self-heals.
+    """
+    global _overlay_store
+    if _overlay_store is None:
+        from .core.access.factory import build_store
+
+        _overlay_store = build_store(config)
+    return _overlay_store
+
+
+def reset_overlay_store() -> None:
+    """Discard the memoized overlay store (test isolation; mirrors reset_config)."""
+    global _overlay_store
+    _overlay_store = None
+
+
+# Admission control for the denied-identity notification path. The email
+# cooldown lives in the storage backend, which is only consulted *inside* the
+# scheduled task — so without a gate here, every denied request already cost an
+# Azure client construction, an asyncio task, and a backend round-trip before
+# anything decided not to send. A denied caller can repeat at will (the 403 is
+# returned immediately), so that work is attacker-controlled.
+_NOTIFY_MIN_INTERVAL_SECONDS = 300
+_NOTIFY_MAX_INFLIGHT = 8
+_NOTIFY_MAX_TRACKED_OIDS = 1024
+
+_notify_last_scheduled: dict[str, float] = {}
+_notify_inflight: set[Any] = set()
+_email_sender = None
+
+
+def reset_notify_state() -> None:
+    """Clear notification admission state (test isolation)."""
+    global _email_sender
+    _notify_last_scheduled.clear()
+    _notify_inflight.clear()
+    _email_sender = None
+
+
+def _notify_admitted(oid: str, now: float) -> bool:
+    """Decide whether to do any notification work for ``oid``, cheaply."""
+    if len(_notify_inflight) >= _NOTIFY_MAX_INFLIGHT:
+        return False
+
+    last = _notify_last_scheduled.get(oid)
+    if last is not None and (now - last) < _NOTIFY_MIN_INTERVAL_SECONDS:
+        return False
+
+    # Bound the table itself: it is keyed by attacker-supplied identities, so an
+    # unbounded dict is the same leak one layer up. Oldest entries go first.
+    if len(_notify_last_scheduled) >= _NOTIFY_MAX_TRACKED_OIDS:
+        for stale, _ in sorted(_notify_last_scheduled.items(), key=lambda kv: kv[1])[
+            :64
+        ]:
+            _notify_last_scheduled.pop(stale, None)
+
+    _notify_last_scheduled[oid] = now
+    return True
+
+
+def _schedule_notify(config: Any, store: Any, requester: Any) -> None:
+    """Fire-and-forget admin email; never blocks or breaks the request path."""
+    global _email_sender
+    from .core.access.factory import build_email_sender
+    from .core.access.notify import notify_access_request
+
+    now_float = time.time()
+    if not _notify_admitted(getattr(requester, "oid", ""), now_float):
+        return
+
+    # Memoized: this builds an Azure credential and client, which is far too
+    # much work to repeat per denied request.
+    if _email_sender is None:
+        _email_sender = build_email_sender(config)
+    sender = _email_sender
+    if sender is None:
+        return
+    now = int(time.time())
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    task = asyncio.create_task(
+        notify_access_request(
+            store=store,
+            requester=requester,
+            secret=config.access_token_secret,
+            approve_base_url=config.access_approve_base_url,
+            admin_emails=config.access_admin_emails,
+            cooldown_hours=config.access_notify_cooldown_hours,
+            ttl_seconds=24 * 3600,
+            send_email=sender,
+            jti=uuid.uuid4().hex,
+            now=now,
+            now_iso=now_iso,
+        )
+    )
+    # Tracked so the in-flight cap above is real, and so the task is not garbage
+    # collected mid-flight (asyncio only holds a weak reference).
+    _notify_inflight.add(task)
+    task.add_done_callback(_notify_inflight.discard)
+
+
+class CanvasCredentialMiddleware:
+    """ASGI middleware for MCP access control and Canvas credentials.
+
+    ``request-header`` mode reads X-Canvas-Token per caller. ``server`` mode
+    uses the operator's CANVAS_API_TOKEN from the server secret store. Both use
+    the server-pinned CANVAS_API_URL.
 
     Fail-closed semantics:
-    - When MCP_ACCESS_KEYS is configured, a missing/invalid X-MCP-Access-Key
-      returns HTTP 401 before anything else (the v1 multi-user gate).
-    - A missing/blank X-Canvas-Token returns HTTP 401 before the app runs.
+    - MCP_ACCESS_KEYS accepts standard Authorization: Bearer credentials and
+      the legacy X-MCP-Access-Key header.
+    - A missing credential for the configured mode fails before the app runs.
     - X-Canvas-URL is ignored (logged); the Canvas API URL is never
       client-controlled, which removes the SSRF surface entirely.
     - The "HTTP request active" marker is set so downstream code refuses to
       fall back to the server's own credentials.
     """
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, *, oauth: bool = False) -> None:
         self.app = app
+        self.oauth = oauth
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -141,11 +384,76 @@ class CanvasCredentialMiddleware:
             await self.app(scope, receive, send)
             return
 
+        config = get_config()
+        path = scope.get("path", "")
+
+        # Deliberately public and information-minimal so container platforms can
+        # check liveness without receiving either secret.
+        if path == "/healthz":
+            method = scope.get("method", "GET").upper()
+            if method not in {"GET", "HEAD"}:
+                await _send_json_error(send, 405, "Method not allowed")
+                return
+            await _send_json_response(
+                send,
+                200,
+                {"status": "ok"},
+                head_only=method == "HEAD",
+            )
+            return
+
+        # FastMCP owns OAuth discovery, registration, consent and callbacks.
+        # Its authentication middleware still protects every MCP request.
+        if self.oauth and path.rstrip("/") != "/mcp":
+            await self.app(scope, receive, send)
+            return
+
+        # --- Admin access-approval routes (intercepted before any token gate) ---
+        if path in (_ADMIN_APPROVE_PATH, _ADMIN_CONFIRM_PATH):
+            from .core.access.factory import feature_ready
+
+            if not (config.access_request_enabled and feature_ready(config)):
+                await _send_json_error(send, 404, "Not found")
+                return
+            store = _access_store(config)
+            if store is None:
+                await _send_json_error(send, 503, "Access service unavailable")
+                return
+            from .core.access import routes
+
+            now = int(time.time())
+            if path == _ADMIN_APPROVE_PATH:
+                await routes.handle_approve(
+                    scope.get("query_string", b""),
+                    send,
+                    store=store,
+                    secret=config.access_token_secret,
+                    now=now,
+                )
+            else:
+                # This route is reached before any authentication, so bound it
+                # before reading anything. It only ever carries a short signed
+                # token in a form post.
+                if scope.get("method", "").upper() != "POST":
+                    await _send_json_error(send, 405, "Method not allowed")
+                    return
+                declared = _declared_content_length(scope.get("headers", []))
+                if declared is not None and declared > _MAX_PUBLIC_BODY_BYTES:
+                    await _send_json_error(send, 413, "Request body too large")
+                    return
+                body = await _read_body(receive, max_bytes=_MAX_PUBLIC_BODY_BYTES)
+                if body is None:
+                    await _send_json_error(send, 413, "Request body too large")
+                    return
+                await routes.handle_confirm(
+                    body, send, store=store, secret=config.access_token_secret, now=now
+                )
+            return
+
         set_http_request_active(True)
         try:
             # Parse headers from ASGI scope (list of [name, value] byte pairs)
             headers = dict(scope.get("headers", []))
-            config = get_config()
 
             if config.entra_auth_enabled:
                 # Entra platform-auth path: Azure App Service has already validated
@@ -158,8 +466,41 @@ class CanvasCredentialMiddleware:
                 if not oid:
                     await _send_json_error(send, 401, "Missing verified Entra identity")
                     return
-                if config.mcp_entra_allowed_oids and oid not in config.mcp_entra_allowed_oids:
-                    await _send_json_error(send, 403, "Identity not authorized for this MCP server")
+                # An empty env allowlist admits every tenant identity ONLY under
+                # the explicit opt-in; otherwise it admits no one by itself, so
+                # with the overlay on it means "overlay grants only".
+                any_identity = (
+                    not config.mcp_entra_allowed_oids
+                    and config.mcp_entra_allow_any_tenant_identity
+                )
+                in_env = oid in config.mcp_entra_allowed_oids
+                in_overlay = False
+                store = None
+                if not (in_env or any_identity) and config.access_request_enabled:
+                    store = _access_store(config)
+                    in_overlay = store.is_granted(oid) if store else False
+                if not (any_identity or in_env or in_overlay):
+                    # Send the deny FIRST, so scheduling the access-request email
+                    # can never delay or break the 403 (auth boundary: respond,
+                    # then notify). The notify is additionally guarded so a
+                    # scheduling error degrades to "no email", never a dropped 403.
+                    await _send_json_error(
+                        send, 403, "Identity not authorized for this MCP server"
+                    )
+                    if config.access_request_enabled and store is not None:
+                        try:
+                            claims_for_req = _client_principal_claims(headers)
+                            from .core.access.store import Requester
+
+                            requester = Requester(
+                                oid=oid,
+                                upn=claims_for_req.get("preferred_username")
+                                or claims_for_req.get("upn", ""),
+                                display_name=claims_for_req.get("name", ""),
+                            )
+                            _schedule_notify(config, store, requester)
+                        except Exception as exc:
+                            log_error(f"access-request notify scheduling failed: {exc}")
                     return
                 claims = _client_principal_claims(headers)
                 # Log only the stable, opaque identifiers (oid GUID, scope, client
@@ -174,28 +515,71 @@ class CanvasCredentialMiddleware:
                     or claims.get("http://schemas.microsoft.com/identity/claims/scope"),
                     entra_azp=claims.get("azp") or claims.get("appid"),
                 )
-            else:
+            elif not self.oauth:
                 # v1 access-key gate (when configured): reject before touching creds.
                 allowed_keys = config.mcp_access_keys
                 if allowed_keys:
-                    presented = headers.get(b"x-mcp-access-key", b"").decode("utf-8", errors="ignore").strip()
-                    if not _access_key_ok(presented, allowed_keys):
-                        await _send_json_error(send, 401, "Invalid or missing X-MCP-Access-Key")
+                    presented, credential_error = _presented_access_key(headers)
+                    if credential_error:
+                        await _send_json_error(
+                            send,
+                            401,
+                            credential_error,
+                            bearer_challenge=True,
+                        )
                         return
+                    if not _access_key_ok(presented, allowed_keys):
+                        await _send_json_error(
+                            send,
+                            401,
+                            "Invalid or missing MCP access key",
+                            bearer_challenge=True,
+                        )
+                        return
+                    poke_user = _poke_user_audit_id(headers)
+                    if poke_user:
+                        log_info(
+                            "MCP request authorized via access key",
+                            poke_user_hash=poke_user,
+                        )
 
-            token = headers.get(b"x-canvas-token", b"").decode("utf-8", errors="ignore").strip()
+            credential_mode = config.mcp_http_credential_mode
+            if credential_mode == "server":
+                if headers.get(b"x-canvas-token", b"").strip():
+                    await _send_json_error(
+                        send,
+                        400,
+                        "X-Canvas-Token is not accepted in server credential mode",
+                    )
+                    return
+                token = config.canvas_api_token.strip()
+                missing_token_message = "Server Canvas API token is not configured"
+            else:
+                token = (
+                    headers.get(b"x-canvas-token", b"")
+                    .decode("utf-8", errors="ignore")
+                    .strip()
+                )
+                missing_token_message = "Missing X-Canvas-Token header"
 
             if b"x-canvas-url" in headers:
-                log_warning("Ignoring X-Canvas-URL header; Canvas API URL is server-pinned")
+                log_warning(
+                    "Ignoring X-Canvas-URL header; Canvas API URL is server-pinned"
+                )
 
             if not token:
-                await _send_json_error(send, 401, "Missing X-Canvas-Token header")
+                status = 500 if credential_mode == "server" else 401
+                await _send_json_error(send, status, missing_token_message)
                 return
 
             canvas_url = config.canvas_api_url.strip()
             if not canvas_url:
-                log_error("CANVAS_API_URL is required in HTTP mode but is not configured")
-                await _send_json_error(send, 500, "Server Canvas API URL is not configured")
+                log_error(
+                    "CANVAS_API_URL is required in HTTP mode but is not configured"
+                )
+                await _send_json_error(
+                    send, 500, "Server Canvas API URL is not configured"
+                )
                 return
 
             set_request_credentials(
@@ -206,19 +590,19 @@ class CanvasCredentialMiddleware:
             clear_http_request_context()
 
 
-def create_server(
-    host: str = "127.0.0.1",
-    port: int = 8000,
-    transport: str = "stdio",
-) -> FastMCP:
-    """Create and configure the Canvas MCP server."""
+def create_server(*, http: bool = False) -> FastMCP:
+    """Create and configure the Canvas MCP server.
+
+    fastmcp takes host/port at serve time (run()/uvicorn), not on the
+    constructor — see _run_http_server.
+    """
     config = get_config()
-    kwargs: dict[str, Any] = {"name": config.mcp_server_name}
-    if transport != "stdio":
-        kwargs["host"] = host
-        kwargs["port"] = port
-    mcp = FastMCP(**kwargs)
-    return mcp
+    auth = None
+    if http and config.mcp_auth_mode == "oidc":
+        from .core.oauth import build_oidc_auth
+
+        auth = build_oidc_auth()
+    return FastMCP(name=config.mcp_server_name, auth=auth)
 
 
 def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
@@ -229,6 +613,7 @@ def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
         role: One of "student", "educator", or "all" (default)
     """
     log_info(f"Registering Canvas MCP tools (role: {role})...")
+    install_tool_result_contract(mcp)
 
     # Shared tools — always registered for all roles
     register_course_tools(mcp)
@@ -238,17 +623,37 @@ def register_all_tools(mcp: FastMCP, role: str = "all") -> None:
     register_shared_module_tools(mcp)
     register_shared_file_tools(mcp)
     register_shared_messaging_tools(mcp)
-    register_shared_quiz_tools(mcp)
     register_discovery_tools(mcp)
+    # Caller-scoped identity: needs no roster permission, so every profile gets it.
+    register_self_identity_tools(mcp)
 
     # Student-specific tools
     if role in ("student", "all"):
         register_student_tools(mcp)
-        register_student_quiz_tools(mcp)  # take Classic Quizzes (start/answer/submit)
+        # Cross-course announcements and activity stream (read-only).
+        register_student_feed_tools(mcp)
+        # Read-only, scoped to groups the caller belongs to (tools/student_groups.py).
+        register_student_group_tools(mcp)
+        # Caller-scoped grade insight (scores + what-if calculator), read-only.
+        register_student_grade_tools(mcp)
+        # Read-only quiz awareness; never takes a quiz or reads questions.
+        register_student_quiz_tools(mcp)
+        # Tier 1 writes register only for tools the operator named in
+        # STUDENT_WRITE_TOOLS (default: none). See tools/student_write.py.
+        register_student_write_tools(mcp)
+        # Calendar and planner reads; its writes follow the same
+        # STUDENT_WRITE_TOOLS gate. See tools/student_calendar.py.
+        register_student_calendar_tools(mcp)
+        # Inbox: recipient lookup is always on; send_message and
+        # reply_to_conversation are STUDENT_WRITE_TOOLS-gated like the rest.
+        register_student_messaging_tools(mcp)
 
     # Educator-specific tools
     if role in ("educator", "all"):
         register_educator_assignment_tools(mcp)
+        register_educator_course_tools(mcp)
+        register_group_creation_tools(mcp)
+        register_content_migration_tools(mcp)
         register_educator_discussion_tools(mcp)
         register_educator_module_tools(mcp)
         register_educator_file_tools(mcp)
@@ -283,7 +688,9 @@ async def _validate_token() -> tuple[bool, str]:
         response = await make_canvas_request("get", "/users/self")
         if isinstance(response, dict) and "error" in response:
             return (False, f"Token validation failed: {response['error']}")
-        user_name = response.get("name", "Unknown") if isinstance(response, dict) else "Unknown"
+        user_name = (
+            response.get("name", "Unknown") if isinstance(response, dict) else "Unknown"
+        )
         return (True, f"Authenticated as: {user_name}")
     except Exception as e:
         return (False, f"Token validation error: {type(e).__name__}: {e}")
@@ -294,6 +701,7 @@ def test_connection() -> bool:
     log_info("Testing Canvas API connection...")
 
     try:
+
         async def test_api() -> bool:
             ok, message = await _validate_token()
             if ok:
@@ -310,43 +718,72 @@ def test_connection() -> bool:
         return False
 
 
+def _cmd_list_grants(args: argparse.Namespace) -> int:
+    """List self-service access grants from the overlay store. Returns an exit code."""
+    store = _access_store(get_config())
+    if store is None:
+        print("Access store unavailable (check ACCESS_* config + az login).")
+        return 1
+    grants = store.list_grants()
+    if not grants:
+        print("No self-service grants.")
+        return 0
+    for g in grants:
+        print(f"{g.oid}\t{g.display_name}\t{g.upn}\t{g.granted_utc}")
+    return 0
+
+
+def _cmd_revoke(args: argparse.Namespace) -> int:
+    """Revoke one self-service access grant by Entra OID. Returns an exit code."""
+    store = _access_store(get_config())
+    if store is None:
+        print("Access store unavailable (check ACCESS_* config + az login).")
+        return 1
+    if store.revoke(args.revoke):
+        print(f"revoked {args.revoke}")
+        return 0
+    print(f"oid not found: {args.revoke}")
+    return 1
+
+
 def main() -> None:
     """Main entry point for the Canvas MCP server."""
     parser = argparse.ArgumentParser(
         description="Canvas MCP Server - AI-powered Canvas LMS integration"
     )
     parser.add_argument(
-        "--test",
-        action="store_true",
-        help="Test Canvas API connection and exit"
+        "--test", action="store_true", help="Test Canvas API connection and exit"
     )
     parser.add_argument(
-        "--config",
-        action="store_true",
-        help="Show current configuration and exit"
+        "--config", action="store_true", help="Show current configuration and exit"
     )
     parser.add_argument(
         "--transport",
         choices=["stdio", "streamable-http"],
         default="stdio",
-        help="Transport protocol (default: stdio)"
+        help="Transport protocol (default: stdio)",
     )
     parser.add_argument(
-        "--host",
-        default="0.0.0.0",
-        help="Host to bind HTTP server (default: 0.0.0.0)"
+        "--host", default="0.0.0.0", help="Host to bind HTTP server (default: 0.0.0.0)"
     )
     parser.add_argument(
-        "--port",
-        type=int,
-        default=8819,
-        help="Port for HTTP server (default: 8819)"
+        "--port", type=int, default=8819, help="Port for HTTP server (default: 8819)"
     )
     parser.add_argument(
         "--role",
         choices=["student", "educator", "all"],
         default=None,
-        help="Tool profile: student (~38 tools), educator (~89 tools), all (default: all)"
+        help="Tool profile: student (~51 tools), educator (~96 tools), all (default: all)"
+    )
+    parser.add_argument(
+        "--list-grants",
+        action="store_true",
+        help="List self-service access grants (hosted; needs az login) and exit",
+    )
+    parser.add_argument(
+        "--revoke",
+        metavar="OID",
+        help="Revoke a self-service access grant by Entra OID and exit",
     )
 
     args = parser.parse_args()
@@ -354,20 +791,89 @@ def main() -> None:
 
     config = get_config()
 
-    # HTTP mode: the Canvas URL is server-pinned and per-user tokens arrive via
-    # X-Canvas-Token. A server token must NOT be set, or a missing request token
-    # could silently fall back to it (mis-attributing actions to the operator).
+    # Admin access-approval commands talk only to the overlay store (Azure, via
+    # az login) — not Canvas — so dispatch them before the Canvas-credential /
+    # HTTP-mode validation below, which they don't need.
+    if args.list_grants:
+        raise SystemExit(_cmd_list_grants(args))
+    if args.revoke:
+        raise SystemExit(_cmd_revoke(args))
+
+    # HTTP mode always pins the Canvas URL. Credential sourcing is explicit:
+    # request-header keeps the existing per-user model; server is a private,
+    # single-user mode for standard bearer-only clients such as Poke.
     if is_http:
-        if not config.canvas_api_url:
-            log_error("CANVAS_API_URL is required in HTTP mode (the Canvas API URL is server-pinned)")
+        if config.mcp_auth_mode not in {"access-key", "oidc"}:
+            log_error("MCP_AUTH_MODE must be 'access-key' or 'oidc'")
             sys.exit(1)
-        if config.canvas_api_token:
+        if config.mcp_auth_mode == "oidc" and (
+            config.mcp_http_credential_mode != "server"
+            or config.mcp_access_keys
+            or config.entra_auth_enabled
+            or config.mcp_allow_unauthenticated
+        ):
+            log_error("OIDC requires server credential mode and cannot be mixed with access keys or external authentication")
+            sys.exit(1)
+        credential_mode = config.mcp_http_credential_mode
+        if credential_mode not in VALID_HTTP_CREDENTIAL_MODES:
+            log_error("MCP_HTTP_CREDENTIAL_MODE must be 'request-header' or 'server'")
+            sys.exit(1)
+        if not config.canvas_api_url:
             log_error(
-                "CANVAS_API_TOKEN must NOT be set in HTTP mode — clients supply their "
-                "own token via the X-Canvas-Token header. Unset it and restart."
+                "CANVAS_API_URL is required in HTTP mode (the Canvas API URL is server-pinned)"
             )
             sys.exit(1)
-        if config.entra_auth_enabled and not config.mcp_allow_unauthenticated:
+        # HTTP mode never calls validate_config() (that path is stdio's .env
+        # check), so the cleartext-URL rejection has to be applied here too.
+        # It matters more here than in stdio: the URL is server-pinned, so one
+        # http:// typo leaks every caller's token, not just the operator's.
+        if not validate_canvas_url_scheme():
+            sys.exit(1)
+
+        if credential_mode == "server":
+            if not config.canvas_api_token:
+                log_error(
+                    "CANVAS_API_TOKEN is required when "
+                    "MCP_HTTP_CREDENTIAL_MODE=server"
+                )
+                sys.exit(1)
+            if not config.mcp_access_keys and config.mcp_auth_mode != "oidc":
+                log_error(
+                    "MCP_ACCESS_KEYS or MCP_AUTH_MODE=oidc is required when "
+                    "MCP_HTTP_CREDENTIAL_MODE=server"
+                )
+                sys.exit(1)
+            if config.mcp_allow_unauthenticated:
+                log_error(
+                    "MCP_ALLOW_UNAUTHENTICATED cannot be enabled in server "
+                    "credential mode"
+                )
+                sys.exit(1)
+            if config.entra_auth_enabled:
+                log_error(
+                    "ENTRA_AUTH_ENABLED is incompatible with server credential mode"
+                )
+                sys.exit(1)
+            if config.access_request_enabled:
+                log_error(
+                    "ACCESS_REQUEST_ENABLED is only supported with Entra "
+                    "request-header deployments"
+                )
+                sys.exit(1)
+        else:
+            if config.canvas_api_token:
+                log_error(
+                    "CANVAS_API_TOKEN must NOT be set in request-header HTTP "
+                    "mode — clients supply their own token via X-Canvas-Token. "
+                    "Unset it and restart."
+                )
+                sys.exit(1)
+
+        if (
+            credential_mode == "request-header"
+            and config.entra_auth_enabled
+            and not config.mcp_allow_unauthenticated
+        ):
             # Entra platform-auth trusts the X-MS-CLIENT-PRINCIPAL-ID header, which
             # is ONLY safe when Azure App Service auth actually fronts the endpoint
             # (it strips client-supplied X-MS-* headers). The app can't detect that
@@ -382,7 +888,36 @@ def main() -> None:
                 "platform, the identity header is client-spoofable."
             )
             sys.exit(1)
-        if not config.entra_auth_enabled and not config.mcp_access_keys:
+        if config.entra_auth_enabled and not config.mcp_entra_allowed_oids:
+            # An empty OID allowlist must never mean "every tenant identity" by
+            # omission (FERPA data): require a declaration, as above.
+            if config.mcp_entra_allow_any_tenant_identity:
+                log_warning(
+                    "MCP_ENTRA_ALLOWED_OIDS is empty and "
+                    "MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY=true: every "
+                    "platform-authenticated tenant identity may use this server."
+                    + (" ACCESS_REQUEST_ENABLED has no effect in this mode."
+                       if config.access_request_enabled else "")
+                )
+            elif config.access_request_enabled:
+                log_warning(
+                    "MCP_ENTRA_ALLOWED_OIDS is empty: only identities granted "
+                    "through the access-request overlay may use this server."
+                )
+            else:
+                log_error(
+                    "ENTRA_AUTH_ENABLED=true with an empty MCP_ENTRA_ALLOWED_OIDS. "
+                    "Refusing to start. Set MCP_ENTRA_ALLOWED_OIDS, enable "
+                    "ACCESS_REQUEST_ENABLED for overlay-only access, or set "
+                    "MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY=true to admit every "
+                    "tenant identity deliberately."
+                )
+                sys.exit(1)
+        if (
+            credential_mode == "request-header"
+            and not config.entra_auth_enabled
+            and not config.mcp_access_keys
+        ):
             # Secure-by-default: refuse to start an ungated endpoint unless the
             # operator has explicitly accepted that external auth fronts it.
             # Student education records are FERPA "Sensitive" data (U of I DAT01)
@@ -420,6 +955,10 @@ def main() -> None:
         if is_http:
             print(f"  Host: {args.host}", file=sys.stderr)
             print(f"  Port: {args.port}", file=sys.stderr)
+            print(
+                f"  HTTP Credential Mode: {config.mcp_http_credential_mode}",
+                file=sys.stderr,
+            )
         else:
             print(f"  Canvas API URL: {config.canvas_api_url}", file=sys.stderr)
         print(f"  Debug Mode: {config.debug}", file=sys.stderr)
@@ -434,24 +973,21 @@ def main() -> None:
             if config.ts_sandbox_timeout_sec > 0:
                 print(
                     f"  Sandbox Timeout: {config.ts_sandbox_timeout_sec}s",
-                    file=sys.stderr
+                    file=sys.stderr,
                 )
             if config.ts_sandbox_memory_limit_mb > 0:
                 print(
                     f"  Sandbox Memory: {config.ts_sandbox_memory_limit_mb}MB",
-                    file=sys.stderr
+                    file=sys.stderr,
                 )
             if config.ts_sandbox_cpu_limit > 0:
                 print(
                     f"  Sandbox CPU Limit: {config.ts_sandbox_cpu_limit}s",
-                    file=sys.stderr
+                    file=sys.stderr,
                 )
             if config.ts_sandbox_block_outbound_network:
                 allowlist = config.ts_sandbox_allowlist_hosts or "canvas API only"
-                print(
-                    f"  Sandbox Network Allowlist: {allowlist}",
-                    file=sys.stderr
-                )
+                print(f"  Sandbox Network Allowlist: {allowlist}", file=sys.stderr)
         if config.institution_name:
             print(f"  Institution: {config.institution_name}", file=sys.stderr)
         sys.exit(0)
@@ -466,14 +1002,22 @@ def main() -> None:
 
     # Initialize audit logging (before any API calls)
     from .core.audit import init_audit_logging
+
     init_audit_logging()
 
     # Normal server startup
     if is_http:
-        log_info(
-            f"Starting Canvas MCP server in HTTP mode on {args.host}:{args.port}"
-        )
-        log_info("Credentials: per-request via X-Canvas-Token header; Canvas API URL is server-pinned")
+        log_info(f"Starting Canvas MCP server in HTTP mode on {args.host}:{args.port}")
+        if config.mcp_http_credential_mode == "server":
+            log_info(
+                f"Credentials: server-held Canvas token behind {config.mcp_auth_mode} "
+                "authentication; Canvas API URL is server-pinned"
+            )
+        else:
+            log_info(
+                "Credentials: per-request via X-Canvas-Token header; Canvas "
+                "API URL is server-pinned"
+            )
     else:
         log_info(f"Starting Canvas MCP server with API URL: {config.canvas_api_url}")
 
@@ -502,6 +1046,7 @@ def main() -> None:
             # validation is now bound to that closed loop.  Reset them so they
             # are recreated fresh inside the event loop that mcp.run() starts.
             from .core import client as _client_module
+
             _client_module.http_client = None
             _client_module._http_client_loop_ref = None
             _client_module._request_semaphore = None
@@ -510,9 +1055,7 @@ def main() -> None:
     log_info("Use Ctrl+C to stop the server")
 
     # Create and configure server
-    mcp = create_server(
-        host=args.host, port=args.port, transport=args.transport
-    )
+    mcp = create_server(http=is_http)
     # Resolve role: CLI flag > env var > default
     role = args.role or config.canvas_role
     if role not in ("student", "educator", "all"):
@@ -523,11 +1066,39 @@ def main() -> None:
     # profile even when the CLI --role flag overrides the CANVAS_ROLE env var.
     config.canvas_role = role
     log_info(f"Tool profile: {role}")
+
+    # Which side-effect tools may exist at all (GHSA-hmr8). Resolved before
+    # registering so a bad value stops startup instead of serving a guess.
+    try:
+        tool_policy = resolve_tool_policy(
+            config.allowed_write_tools, "http" if is_http else "stdio"
+        )
+    except ToolPolicyError as exc:
+        log_error(str(exc))
+        sys.exit(1)
+
     register_all_tools(mcp, role=role)
+
+    removed_tools = asyncio.run(apply_tool_policy(mcp, tool_policy))
+    served = [tool.name for tool in asyncio.run(mcp.list_tools(run_middleware=False))]
+    notice = policy_notice(tool_policy, served, "http" if is_http else "stdio")
+    if notice:
+        mcp.instructions = notice
+    if tool_policy.enforced:
+        log_info(
+            f"Tool policy ({tool_policy.source}): removed {len(removed_tools)} "
+            "side-effect tool(s) not allowed by ALLOWED_WRITE_TOOLS",
+            removed=", ".join(removed_tools) or "none",
+        )
+    else:
+        log_info(
+            f"Tool policy ({tool_policy.source}): all registered tools available; "
+            "set ALLOWED_WRITE_TOOLS to restrict tools that change Canvas"
+        )
 
     try:
         if is_http:
-            _run_http_server(mcp)
+            _run_http_server(mcp, host=args.host, port=args.port)
         else:
             mcp.run()
     except KeyboardInterrupt:
@@ -547,19 +1118,34 @@ def main() -> None:
         log_info("Server stopped")
 
 
-def _run_http_server(mcp: FastMCP) -> None:
+def create_http_app(mcp: FastMCP) -> Any:
+    """Build the HTTP app with Canvas context and FastMCP's OAuth boundary."""
+    from starlette.middleware import Middleware
+
+    oauth = get_config().mcp_auth_mode == "oidc"
+    if oauth and mcp.auth is None:
+        raise ValueError("OIDC mode requires a FastMCP auth provider")
+    # Stateless requests retain the caller's ContextVars without stale sessions.
+    # OAuth routes bypass Canvas credentials, but /mcp still reaches FastMCP's
+    # bearer verification before any tool or resource executes.
+    return mcp.http_app(
+        stateless_http=True,
+        middleware=[Middleware(CanvasCredentialMiddleware, oauth=oauth)],
+    )
+
+
+def _run_http_server(mcp: FastMCP, host: str, port: int) -> None:
     """Run the MCP server with HTTP transport and credential middleware."""
     import uvicorn
 
-    # Get the Starlette app from FastMCP, then wrap with credential middleware
-    starlette_app = mcp.streamable_http_app()
-    app = CanvasCredentialMiddleware(starlette_app)
+    app = create_http_app(mcp)
 
     config = uvicorn.Config(
         app,
-        host=mcp.settings.host,
-        port=mcp.settings.port,
+        host=host,
+        port=port,
         log_level="info",
+        access_log=False,  # OAuth callbacks contain short-lived credentials.
     )
     server = uvicorn.Server(config)
     import anyio

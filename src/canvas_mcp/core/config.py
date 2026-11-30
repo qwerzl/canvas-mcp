@@ -15,6 +15,30 @@ _INVALID_INT_ENV_VARS: dict[str, str] = {}
 _INVALID_FLOAT_ENV_VARS: dict[str, str] = {}
 
 VALID_SANDBOX_MODES = frozenset({"auto", "local", "container"})
+VALID_HTTP_CREDENTIAL_MODES = frozenset({"request-header", "server"})
+
+# Canonical names of the student write tools an operator may enable via
+# STUDENT_WRITE_TOOLS. Declared here rather than in the tools package so config
+# stays free of imports from it. Quiz-taking is deliberately absent: it is an
+# academic-integrity decision gated behind its own separate flag, not something
+# an operator can switch on by naming it in this allowlist.
+STUDENT_WRITE_TOOL_NAMES = frozenset({
+    "submit_assignment",
+    "comment_on_my_submission",
+    "mark_module_item_done",
+    # Calendar and planner (tools/student_calendar.py). Personal state only:
+    # notes, planner check-marks and events on the caller's own calendar.
+    "create_planner_note",
+    "update_planner_note",
+    "delete_planner_note",
+    "mark_planner_item_complete",
+    "create_personal_calendar_event",
+    "delete_personal_calendar_event",
+    # Inbox (tools/student_messaging.py). Preview-then-confirm, explicit
+    # recipients only, narrower than the educator send_conversation.
+    "send_message",
+    "reply_to_conversation",
+})
 
 
 def _parse_keys(raw: str) -> frozenset[str]:
@@ -70,11 +94,104 @@ def _normalize_canvas_url(raw: str) -> str:
     return urlunparse(parsed._replace(path=path, params="", query="", fragment=""))
 
 
+def _is_loopback(hostname: str | None) -> bool:
+    """True for addresses that never leave the machine.
+
+    The only place cleartext HTTP is defensible is a local development Canvas,
+    where there is no network path to sniff.
+    """
+    if not hostname:
+        return False
+    host = hostname.strip().strip("[]").lower()
+    if host in {"localhost", "::1"}:
+        return True
+    try:
+        import ipaddress
+
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+# Canonical checker names accepted in ACCESSIBILITY_CHECKERS, with aliases.
+ACCESSIBILITY_CHECKER_ALIASES: dict[str, str] = {
+    "ufixit": "ufixit",
+    "udoit": "ufixit",
+}
+
+
+def _parse_accessibility_checkers(raw: str) -> frozenset[str]:
+    """Normalise ACCESSIBILITY_CHECKERS to canonical checker names.
+
+    "none" (or an empty value) yields an empty set. Unknown names are dropped
+    with a warning at parse time — validate_config() only runs on the stdio
+    startup path, so deferring the warning there would lose it in HTTP mode.
+    """
+    names = [n.strip().lower() for n in raw.replace(",", " ").split() if n.strip()]
+    known: set[str] = set()
+    unknown: set[str] = set()
+    for name in names:
+        if name == "none":
+            continue
+        canonical = ACCESSIBILITY_CHECKER_ALIASES.get(name)
+        if canonical is None:
+            unknown.add(name)
+        else:
+            known.add(canonical)
+    if unknown:
+        log_warning(
+            "ACCESSIBILITY_CHECKERS names unknown checkers; they will be ignored "
+            f"(known: {', '.join(sorted(ACCESSIBILITY_CHECKER_ALIASES))}, none): "
+            f"{', '.join(sorted(unknown))}"
+        )
+    return frozenset(known)
+
+
 def _bool_env(name: str, default: bool) -> bool:
     value = os.getenv(name)
     if value is None:
         return default
     return value.strip().lower() == "true"
+
+
+def validate_canvas_url_scheme() -> bool:
+    """Reject a cleartext Canvas origin. Returns False when startup must abort.
+
+    Every Canvas request carries the token in an Authorization header, so an
+    http:// origin puts a credential for student records on the wire for anyone
+    on the path. A warning is not proportionate to that.
+
+    Called from BOTH startup paths. validate_config() runs only in stdio mode,
+    and HTTP mode is where this matters most: the Canvas URL is server-pinned,
+    so one operator typo would leak *every* caller's token, not just their own.
+    """
+    from urllib.parse import urlparse
+
+    config = get_config()
+    parsed = urlparse(config.canvas_api_url)
+    if not parsed.scheme or parsed.scheme == "https" or not parsed.netloc:
+        # Missing scheme / missing host are reported separately by
+        # validate_config(); this function only owns the cleartext case.
+        return True
+    if parsed.scheme != "http":
+        return True
+
+    if _is_loopback(parsed.hostname) and _bool_env("CANVAS_ALLOW_INSECURE_HTTP", False):
+        log_warning(
+            "CANVAS_API_URL uses cleartext http:// to a loopback address; "
+            "allowed because CANVAS_ALLOW_INSECURE_HTTP is set. Never use "
+            "this against a real Canvas instance.",
+            current_url=config.canvas_api_url,
+        )
+        return True
+
+    log_error(
+        "CANVAS_API_URL must use 'https://'. The Canvas API token is sent "
+        "on every request, so a cleartext URL exposes it on the network. "
+        "For local development against a loopback address only, set "
+        "CANVAS_ALLOW_INSECURE_HTTP=true.",
+    )
+    return False
 
 
 def _int_env(name: str, default: int) -> int:
@@ -103,6 +220,30 @@ def _float_env(name: str, default: float) -> float:
     return parsed
 
 
+_DEFAULT_TS_SANDBOX_UID_GID = "65532:65532"
+_TS_SANDBOX_UID_GID_PATTERN = re.compile(r"^[0-9]{1,10}:[0-9]{1,10}$")
+
+
+def _parse_ts_sandbox_uid_gid(value: str) -> str:
+    """Return a safe numeric uid:gid for every transport startup path."""
+    if not _TS_SANDBOX_UID_GID_PATTERN.fullmatch(value):
+        log_warning(
+            "TS_SANDBOX_UID_GID should be in <uid>:<gid> numeric form; "
+            f"defaulting to '{_DEFAULT_TS_SANDBOX_UID_GID}' (got '{value}')"
+        )
+        return _DEFAULT_TS_SANDBOX_UID_GID
+
+    uid, gid = (int(part) for part in value.split(":"))
+    if uid == 0 or gid == 0:
+        log_warning(
+            "TS_SANDBOX_UID_GID must use a non-zero uid and non-zero gid; "
+            f"defaulting to '{_DEFAULT_TS_SANDBOX_UID_GID}' (got '{value}')"
+        )
+        return _DEFAULT_TS_SANDBOX_UID_GID
+
+    return value
+
+
 class Config:
     """Configuration class for Canvas MCP server."""
 
@@ -123,6 +264,9 @@ class Config:
         self.max_concurrent_requests = _int_env("MAX_CONCURRENT_REQUESTS", 10)
         self.read_file_max_size_mb = _float_env("READ_FILE_MAX_SIZE_MB", 100.0)
 
+        # Additional read API surface is an explicit operator choice (#421).
+        self.discussion_graphql_enabled = _bool_env("DISCUSSION_GRAPHQL_ENABLED", False)
+
         # Development configuration
         self.log_level = os.getenv("LOG_LEVEL", "INFO").upper()
         self.log_api_requests = _bool_env("LOG_API_REQUESTS", False)
@@ -140,22 +284,50 @@ class Config:
         # Code execution sandbox configuration (secure defaults)
         self.enable_ts_sandbox = _bool_env("ENABLE_TS_SANDBOX", True)
         self.ts_sandbox_mode = os.getenv("TS_SANDBOX_MODE", "auto").lower()
-        self.ts_sandbox_block_outbound_network = _bool_env("TS_SANDBOX_BLOCK_OUTBOUND_NETWORK", True)
+        self.ts_sandbox_block_outbound_network = _bool_env(
+            "TS_SANDBOX_BLOCK_OUTBOUND_NETWORK", True
+        )
         self.ts_sandbox_allowlist_hosts = os.getenv("TS_SANDBOX_ALLOWLIST_HOSTS", "")
         self.ts_sandbox_cpu_limit = _int_env("TS_SANDBOX_CPU_LIMIT", 30)
         self.ts_sandbox_memory_limit_mb = _int_env("TS_SANDBOX_MEMORY_LIMIT_MB", 512)
         self.ts_sandbox_timeout_sec = _int_env("TS_SANDBOX_TIMEOUT_SEC", 120)
         self.ts_sandbox_container_image = os.getenv("TS_SANDBOX_CONTAINER_IMAGE", "node:20-alpine")
+        self.ts_sandbox_uid_gid = _parse_ts_sandbox_uid_gid(
+            os.getenv("TS_SANDBOX_UID_GID", _DEFAULT_TS_SANDBOX_UID_GID)
+        )
 
-        # Code execution kill switch — set EXECUTE_TYPESCRIPT_ENABLED=false to
-        # disable the execute_typescript tool without changing CANVAS_ROLE.
-        self.execute_typescript_enabled = _bool_env("EXECUTE_TYPESCRIPT_ENABLED", True)
+        # Code execution is opt-in — set EXECUTE_TYPESCRIPT_ENABLED=true to
+        # enable the execute_typescript tool (independent of CANVAS_ROLE).
+        # Off by default: arbitrary code execution should be a deliberate
+        # operator choice, not something a default install exposes (#157).
+        self.execute_typescript_enabled = _bool_env("EXECUTE_TYPESCRIPT_ENABLED", False)
+
+        # Accessibility checkers available on this Canvas instance (#325).
+        # The UFIXIT/UDOIT report pipeline (fetch_ufixit_report ->
+        # parse_ufixit_violations -> format_accessibility_summary) only works
+        # where that add-on is installed; institutions without it get three
+        # tools that can never return anything. Comma- or space-separated
+        # names; "ufixit" and "udoit" are aliases. Empty or "none" registers
+        # only the add-on-free built-in scanner. Default keeps today's set.
+        self.accessibility_checkers = _parse_accessibility_checkers(
+            os.getenv("ACCESSIBILITY_CHECKERS", "ufixit")
+        )
 
         # HTTP access-key gate (v1, multi-user). Comma- or whitespace-separated
         # list of accepted keys; an HTTP caller must present a matching
         # X-MCP-Access-Key header. Empty disables the gate (rely on external
         # auth). stdio mode ignores this entirely.
         self.mcp_access_keys = _parse_keys(os.getenv("MCP_ACCESS_KEYS", ""))
+        self.mcp_auth_mode = os.getenv("MCP_AUTH_MODE", "access-key").strip().lower()
+
+        # How HTTP requests obtain their Canvas API credential:
+        # - request-header: each caller supplies X-Canvas-Token (multi-user)
+        # - server: use CANVAS_API_TOKEN from the server secret store (private,
+        #   single-user deployments such as Poke)
+        # stdio ignores this setting and continues to use CANVAS_API_TOKEN.
+        self.mcp_http_credential_mode = (
+            os.getenv("MCP_HTTP_CREDENTIAL_MODE", "request-header").strip().lower()
+        )
 
         # Secure-by-default: in HTTP mode, an unconfigured key gate makes the
         # server exit unless the operator EXPLICITLY opts into unauthenticated
@@ -169,10 +341,40 @@ class Config:
         # reads that for per-identity authorization + audit (the token is already
         # validated upstream). Gate behind a flag so local/stdio runs never trust
         # the spoofable X-MS-* headers. mcp_entra_allowed_oids is the allowlist of
-        # Entra object IDs permitted to use this server (empty = allow any
-        # platform-authenticated identity).
+        # Entra object IDs permitted to use this server. An empty list admits no
+        # one by itself: with ACCESS_REQUEST_ENABLED it means "overlay grants
+        # only", and admitting every tenant identity needs the explicit
+        # MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY=true (startup refuses otherwise).
         self.entra_auth_enabled = _bool_env("ENTRA_AUTH_ENABLED", False)
         self.mcp_entra_allowed_oids = _parse_keys(os.getenv("MCP_ENTRA_ALLOWED_OIDS", ""))
+        self.mcp_entra_allow_any_tenant_identity = _bool_env(
+            "MCP_ENTRA_ALLOW_ANY_TENANT_IDENTITY", False
+        )
+
+        # --- Self-service access-approval flow (hosted-only; off by default) ---
+        # Feature flag. When false (default) the gate behaves exactly as before
+        # and the /admin/access/* routes 404. See internal access-approval spec.
+        self.access_request_enabled = _bool_env("ACCESS_REQUEST_ENABLED", False)
+        # Azure Table Storage overlay (managed-identity auth; no keys).
+        self.access_table_account = os.getenv("ACCESS_TABLE_ACCOUNT", "")
+        self.access_table_name = os.getenv("ACCESS_TABLE_NAME", "accessoverlay")
+        # Azure Communication Services email.
+        self.acs_endpoint = os.getenv("ACS_ENDPOINT", "")
+        self.acs_sender = os.getenv("ACS_SENDER", "")
+        # Admin notification recipients (comma/space separated).
+        self.access_admin_emails = [
+            e.strip()
+            for e in os.getenv("ACCESS_ADMIN_EMAILS", "").replace(",", " ").split()
+            if e.strip()
+        ]
+        # Public base URL used to build approval links (no trailing slash).
+        self.access_approve_base_url = os.getenv("ACCESS_APPROVE_BASE_URL", "").rstrip(
+            "/"
+        )
+        # HMAC secret for approval tokens; empty disables the feature (fail-closed).
+        self.access_token_secret = os.getenv("ACCESS_TOKEN_SECRET", "")
+        # Suppress re-emailing the admin for the same OID within this window.
+        self.access_notify_cooldown_hours = _int_env("ACCESS_NOTIFY_COOLDOWN_HOURS", 24)
 
         # Optional metadata
         self.institution_name = os.getenv("INSTITUTION_NAME", "")
@@ -180,6 +382,40 @@ class Config:
 
         # Role-based tool filtering
         self.canvas_role = os.getenv("CANVAS_ROLE", "all").lower()
+
+        # Operator allowlist for tools with side effects (GHSA-hmr8). Kept raw:
+        # its meaning depends on the transport, so core/tool_policy.py resolves
+        # it at startup. Unset on HTTP means read-only; unset on stdio means
+        # unrestricted.
+        self.allowed_write_tools: str | None = os.getenv("ALLOWED_WRITE_TOOLS")
+
+        # --- Student write tools (#170) ---
+        # Campus-wide operator ceiling. Empty (the default) means NO student write
+        # tool is registered, so an unlisted tool never enters the MCP tool list at
+        # all. Accepts comma- and/or space-separated tool names.
+        self.student_write_tools = frozenset(
+            name.strip()
+            for name in os.getenv("STUDENT_WRITE_TOOLS", "").replace(",", " ").split()
+            if name.strip()
+        )
+        # Per-course instructor policy. Can further restrict (never expand) the
+        # operator ceiling above.
+        self.course_agent_policy_enabled = _bool_env(
+            "COURSE_AGENT_POLICY_ENABLED", True
+        )
+        # Posture when a course has no policy artifact. Institutional decision, so
+        # it is operator-configurable; "deny" is the safe default.
+        self.course_agent_policy_default = (
+            os.getenv("COURSE_AGENT_POLICY_DEFAULT", "deny").strip().lower()
+        )
+        # Denials cache longer than grants. A stale grant is a revocation window on
+        # an attempt-consuming action, so it is deliberately short.
+        self.course_agent_policy_allow_ttl = _int_env(
+            "COURSE_AGENT_POLICY_ALLOW_TTL", 30
+        )
+        self.course_agent_policy_deny_ttl = _int_env(
+            "COURSE_AGENT_POLICY_DENY_TTL", 300
+        )
 
 
 # Global configuration instance
@@ -263,11 +499,8 @@ def validate_config() -> bool:
             "CANVAS_API_URL is missing a hostname",
             current_url=config.canvas_api_url,
         )
-    elif parsed_url.scheme != "https":
-        log_warning(
-            "CANVAS_API_URL should use the 'https://' scheme",
-            current_url=config.canvas_api_url,
-        )
+    elif not validate_canvas_url_scheme():
+        return False
 
     if (
         config.canvas_api_url_configured
@@ -292,6 +525,23 @@ def validate_config() -> bool:
             f"defaulting to 'all' (got '{config.canvas_role}')"
         )
         config.canvas_role = "all"
+
+    # Student write policy: an unrecognized posture must fail closed, not fall
+    # through to something permissive.
+    valid_postures = ("allow", "deny")
+    if config.course_agent_policy_default not in valid_postures:
+        log_warning(
+            f"COURSE_AGENT_POLICY_DEFAULT should be one of {', '.join(valid_postures)}; "
+            f"defaulting to 'deny' (got '{config.course_agent_policy_default}')"
+        )
+        config.course_agent_policy_default = "deny"
+
+    unknown_write_tools = config.student_write_tools - STUDENT_WRITE_TOOL_NAMES
+    if unknown_write_tools:
+        log_warning(
+            "STUDENT_WRITE_TOOLS names unknown tools; they will be ignored: "
+            f"{', '.join(sorted(unknown_write_tools))}"
+        )
 
     for env_name, env_value in _INVALID_INT_ENV_VARS.items():
         log_warning(

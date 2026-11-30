@@ -12,6 +12,7 @@ from typing import Any
 from .anonymization import generate_anonymous_id
 from .client import fetch_all_paginated_results, make_canvas_request
 from .dates import format_date
+from .validation import numeric_id_error, path_segment_error
 
 
 class PeerReviewCommentAnalyzer:
@@ -39,7 +40,7 @@ class PeerReviewCommentAnalyzer:
 
     async def get_peer_review_comments(
         self,
-        course_id: int,
+        course_id: int | str,
         assignment_id: int,
         include_reviewer_info: bool = True,
         include_reviewee_info: bool = True,
@@ -60,6 +61,10 @@ class PeerReviewCommentAnalyzer:
         Returns:
             Dict containing assignment info, peer reviews with comments, and summary statistics
         """
+        if id_error := numeric_id_error(assignment_id=assignment_id):
+            return {"error": id_error.removeprefix("Error: ")}
+        if segment_error := path_segment_error("course_id", str(course_id)):
+            return {"error": segment_error}
         try:
             # Get assignment details
             assignment_response = await make_canvas_request(
@@ -243,7 +248,7 @@ class PeerReviewCommentAnalyzer:
 
     async def analyze_peer_review_quality(
         self,
-        course_id: int,
+        course_id: int | str,
         assignment_id: int,
         analysis_criteria: dict[str, Any] | None = None,
         generate_report: bool = True
@@ -486,7 +491,7 @@ class PeerReviewCommentAnalyzer:
 
     async def identify_problematic_peer_reviews(
         self,
-        course_id: int,
+        course_id: int | str,
         assignment_id: int,
         criteria: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -503,7 +508,7 @@ class PeerReviewCommentAnalyzer:
         """
         try:
             # Default criteria
-            default_criteria = {
+            default_criteria: dict[str, Any] = {
                 "min_word_count": 10,
                 "generic_phrases": ["good job", "nice work", "looks good"],
                 "max_quality_score": 2.0
@@ -565,7 +570,7 @@ class PeerReviewCommentAnalyzer:
                     })
 
             # Categorize flags
-            flag_summary = Counter()
+            flag_summary: Counter[str] = Counter()
             for review in flagged_reviews:
                 for flag in review["flags"]:
                     flag_summary[flag] += 1

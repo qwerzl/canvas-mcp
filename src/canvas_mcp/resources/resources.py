@@ -1,12 +1,12 @@
 """MCP resources and prompts for Canvas integration."""
 
 from pathlib import Path
-from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 
 from ..core.cache import get_course_id
 from ..core.client import fetch_all_paginated_results, make_canvas_request
+from ..core.untrusted_content import fence_untrusted, fence_untrusted_inline
 from ..core.validation import validate_params
 
 
@@ -22,17 +22,19 @@ def register_resources_and_prompts(mcp: FastMCP) -> None:
         """Get the syllabus for a specific course."""
         course_id = await get_course_id(course_identifier)
 
-        response = await make_canvas_request("get", f"/courses/{course_id}")
+        response = await make_canvas_request(
+            "get", f"/courses/{course_id}", params={"include[]": "syllabus_body"}
+        )
 
         if "error" in response:
             return f"Error fetching syllabus: {response['error']}"
 
-        syllabus_body = response.get("syllabus_body", "")
+        syllabus_body: str = response.get("syllabus_body", "")
 
         if not syllabus_body:
             return "No syllabus available for this course."
 
-        return syllabus_body
+        return fence_untrusted(syllabus_body, "course syllabus")
 
     @mcp.resource(
         name="assignment-description",
@@ -54,18 +56,18 @@ def register_resources_and_prompts(mcp: FastMCP) -> None:
         if "error" in response:
             return f"Error fetching assignment description: {response['error']}"
 
-        description = response.get("description", "")
+        description: str = response.get("description", "")
 
         if not description:
             return "No description available for this assignment."
 
-        return description
+        return fence_untrusted(description, "assignment description")
 
     @mcp.prompt(
         name="summarize-course",
         description="Generate a summary of a Canvas course"
     )
-    async def summarize_course(course_identifier: str) -> list[dict[str, Any]]:
+    async def summarize_course(course_identifier: str) -> str:
         """Generate a summary of a Canvas course."""
         course_id = await get_course_id(course_identifier)
 
@@ -73,7 +75,7 @@ def register_resources_and_prompts(mcp: FastMCP) -> None:
         course_response = await make_canvas_request("get", f"/courses/{course_id}")
 
         if "error" in course_response:
-            return [{"role": "user", "content": f"Error fetching course: {course_response['error']}"}]
+            return f"Error fetching course: {course_response['error']}"
 
         # Get assignments
         assignments_response = await fetch_all_paginated_results(f"/courses/{course_id}/assignments")
@@ -101,12 +103,11 @@ def register_resources_and_prompts(mcp: FastMCP) -> None:
             modules_info = f"{modules_count} modules"
 
         # Create prompt
-        course_name = course_response.get("name", "Unknown course")
-        course_code = course_response.get("course_code", "No code")
+        course_name = fence_untrusted_inline(course_response.get("name", "Unknown course"), "course name")
+        course_code = fence_untrusted_inline(course_response.get("course_code", "No code"), "course code")
 
-        return [
-            {"role": "system", "content": "You are a helpful assistant that summarizes Canvas course information."},
-            {"role": "user", "content": f"""
+        return f"""You are a helpful assistant that summarizes Canvas course information.
+
 Please provide a summary of the Canvas course:
 
 Course: {course_name} ({course_code})
@@ -114,9 +115,7 @@ Code: {course_code}
 Assignments: {assignments_info}
 Modules: {modules_info}
 
-Summarize the key information about this course and suggest what the user might want to know about it.
-            """}
-        ]
+Summarize the key information about this course and suggest what the user might want to know about it."""
 
     @mcp.resource(
         name="code-api-file",

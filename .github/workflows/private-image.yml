@@ -1,0 +1,37 @@
+name: Private server image
+on:
+  push:
+    branches: [main, codex/kanidm-oauth]
+    paths:
+      - src/**
+      - pyproject.toml
+      - uv.lock
+      - deploy/kanidm/Dockerfile
+      - .github/workflows/private-image.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.repository == 'qwerzl/canvas-mcp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build locked private-server image
+        env:
+          IMAGE: ghcr.io/qwerzl/canvas-mcp
+        run: docker build --label org.opencontainers.image.source=https://github.com/qwerzl/canvas-mcp -f deploy/kanidm/Dockerfile -t "$IMAGE:$GITHUB_SHA" .
+      - name: Publish commit-tagged image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ghcr.io/qwerzl/canvas-mcp
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
